@@ -39,6 +39,8 @@ SUPPORTED_EXTENSIONS = (
 
 LEGACY_UNSUPPORTED = {".doc", ".ppt", ".xls"}
 
+THINK_TAG_RE = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+
 
 def _vector_literal(vec: list[float]) -> str:
     return "[" + ",".join(f"{x:.6f}" for x in vec) + "]"
@@ -175,7 +177,6 @@ def _extract_docx(file_bytes: bytes) -> tuple[str, str, int, list[dict]]:
     if not blocks:
         raise ValueError("No readable text found in this Word document.")
 
-    # Group paragraphs into logical sections of ~2500 chars
     sections: list[tuple[int, str]] = []
     buf: list[str] = []
     buf_len = 0
@@ -254,23 +255,46 @@ def _extract_text_file(ext: str, file_bytes: bytes) -> tuple[str, str, int, list
     return file_type, "Part", 1, chunks
 
 
-async def _extract_image_with_gemini(
+def _strip_think_tags(text: str) -> str:
+    return THINK_TAG_RE.sub("", text).strip()
+
+
+async def _extract_image_with_vision(
     client: httpx.AsyncClient,
     ext: str,
     file_bytes: bytes,
     user_gemini_key: str | None = None,
 ) -> tuple[str, str, int, list[dict]]:
-    keys = [
-        (user_gemini_key or "").strip(),
-        os.getenv("GEMINI_API_KEY", "").strip(),
-        os.getenv("GEMINI_API_KEY_1", "").strip(),
-        os.getenv("GEMINI_API_KEY_2", "").strip(),
-        os.getenv("GOOGLE_API_KEY", "").strip(),
+    gemini_keys = [
+        k
+        for k in dict.fromkeys(
+            [
+                (user_gemini_key or "").strip(),
+                os.getenv("GEMINI_API_KEY", "").strip(),
+                os.getenv("GEMINI_API_KEY_1", "").strip(),
+                os.getenv("GEMINI_API_KEY_2", "").strip(),
+                os.getenv("GEMINI_KEY_1", "").strip(),
+                os.getenv("GEMINI_KEY_2", "").strip(),
+                os.getenv("GOOGLE_API_KEY", "").strip(),
+            ]
+        )
+        if k
     ]
-    valid_keys = [k for k in dict.fromkeys(keys) if k]
-    if not valid_keys:
+    groq_keys = [
+        k
+        for k in dict.fromkeys(
+            [
+                os.getenv("GROQ_API_KEY", "").strip(),
+                os.getenv("GROQ_API_KEY_1", "").strip(),
+                os.getenv("GROQ_KEY", "").strip(),
+            ]
+        )
+        if k
+    ]
+
+    if not gemini_keys and not groq_keys:
         raise ValueError(
-            "Image indexing requires a Gemini API key. Add your free Gemini key in Settings or configure GEMINI_API_KEY."
+            "Image indexing requires a Gemini or Groq API key. Add your free Gemini key in Settings or configure backend keys."
         )
 
     mime_type = IMAGE_MIME_MAP[ext]
@@ -281,7 +305,26 @@ async def _extract_image_with_gemini(
         "briefly describe the components and connections accurately in plain text. "
         "Do not invent text that is not visible."
     )
-    payload = {
+
+    errors: list[str] = []
+    extracted = ""
+
+    # 1. Try Gemini Vision (current active multimodal models)
+    gemini_models = [
+        m
+        for m in dict.fromkeys(
+            [
+                os.getenv("GEMINI_VISION_MODEL", "").strip(),
+                os.getenv("GEMINI_MODEL", "").strip(),
+                "gemini-3.8-flash",
+                "gemini-helium",
+                "gemini-4-neon",
+                "gemini-2.5-flash",
+            ]
+        )
+        if m
+    ]
+    gemini_payload = {
         "contents": [
             {
                 "parts": [
@@ -293,38 +336,97 @@ async def _extract_image_with_gemini(
         "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1500},
     }
 
-    preferred = os.getenv("GEMINI_VISION_MODEL", "").strip()
-    models = [m for m in [preferred, "gemini-2.5-flash", "gemini-2.0-flash"] if m]
-
-    extracted = ""
-    for key in valid_keys:
-        for model in models:
+    for key in gemini_keys:
+        for model in gemini_models:
             try:
                 resp = await client.post(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}",
-                    json=payload,
+                    json=gemini_payload,
                     timeout=35.0,
                 )
                 if resp.status_code != 200:
+                    errors.append(f"gemini/{model}={resp.status_code}")
                     continue
                 data = resp.json()
                 candidates = data.get("candidates") or []
                 if not candidates:
+                    errors.append(f"gemini/{model}=empty")
                     continue
                 parts = (candidates[0].get("content") or {}).get("parts") or []
-                text = "\n".join(str(p.get("text") or "") for p in parts).strip()
+                text = _strip_think_tags(
+                    "\n".join(str(p.get("text") or "") for p in parts)
+                )
                 if len(text) >= 15:
                     extracted = text
                     break
-            except Exception:
+                errors.append(f"gemini/{model}=short")
+            except Exception as exc:
+                errors.append(f"gemini/{model}={type(exc).__name__}")
                 continue
         if extracted:
             break
 
+    # 2. Fail over to Groq Vision (qwen/qwen3.8-27b & llama-4-scout)
+    if not extracted and groq_keys:
+        groq_models = [
+            m
+            for m in dict.fromkeys(
+                [
+                    os.getenv("GROQ_VISION_MODEL", "").strip(),
+                    "qwen/qwen3.8-27b",
+                    "meta-llama/llama-4-scout-17b-16e-instruct",
+                ]
+            )
+            if m
+        ]
+        data_uri = f"data:{mime_type};base64,{b64_img}"
+        for key in groq_keys:
+            for model in groq_models:
+                try:
+                    resp = await client.post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={
+                            "Authorization": f"Bearer {key}",
+                            "Content-Type": "application/json",
+                        },
+                        json={
+                            "model": model,
+                            "messages": [
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {"type": "text", "text": prompt},
+                                        {"type": "image_url", "image_url": {"url": data_uri}},
+                                    ],
+                                }
+                            ],
+                            "temperature": 0.1,
+                            "max_tokens": 1500,
+                        },
+                        timeout=35.0,
+                    )
+                    if resp.status_code != 200:
+                        errors.append(f"groq/{model}={resp.status_code}")
+                        continue
+                    data = resp.json()
+                    choices = data.get("choices") or []
+                    msg = (choices[0].get("message") or {}) if choices else {}
+                    text = _strip_think_tags(str(msg.get("content") or ""))
+                    if len(text) >= 15:
+                        extracted = text
+                        break
+                    errors.append(f"groq/{model}=short")
+                except Exception as exc:
+                    errors.append(f"groq/{model}={type(exc).__name__}")
+                    continue
+            if extracted:
+                break
+
     if not extracted:
+        summary = ", ".join(errors[:5]) if errors else "no response"
         raise ValueError(
-            "Could not extract text from this image (Gemini Vision may be temporarily busy or the image has no readable content). "
-            "Try again shortly or add your personal Gemini key in Settings."
+            f"Could not extract text from this image ({summary}). "
+            "Try a clearer image under 3 MB, retry shortly, or add your personal Gemini key in Settings."
         )
 
     chunks = _chunk_sections([(1, extracted)])
@@ -380,7 +482,7 @@ async def ingest_student_file(
     elif ext == ".csv":
         file_type, unit_label, unit_count, chunks = _extract_csv(file_bytes)
     elif ext in IMAGE_MIME_MAP:
-        file_type, unit_label, unit_count, chunks = await _extract_image_with_gemini(
+        file_type, unit_label, unit_count, chunks = await _extract_image_with_vision(
             client, ext, file_bytes, user_gemini_key=user_gemini_key
         )
     else:
