@@ -1090,3 +1090,36 @@ async def report_tutor_message(
         if resp.status_code not in (200, 201):
             raise HTTPException(status_code=resp.status_code, detail=resp.text)
         return {"ok": True}
+
+
+class CheckEmailPayload(BaseModel):
+    email: str
+
+
+@app.post("/auth/check-email")
+async def check_email_exists(payload: CheckEmailPayload):
+    target = payload.email.strip().lower()
+    if not target or "@" not in target:
+        return {"exists": False}
+
+    async with httpx.AsyncClient(timeout=15) as client:
+        headers = _service_headers()
+        page = 1
+        while page <= 10:
+            res = await client.get(
+                f"{SUPABASE_URL}/auth/v1/admin/users",
+                params={"page": page, "per_page": 1000},
+                headers=headers,
+            )
+            if res.status_code != 200:
+                raise HTTPException(502, "Could not verify email")
+            data = res.json()
+            users = data.get("users", []) if isinstance(data, dict) else []
+            for u in users:
+                if (u.get("email") or "").strip().lower() == target:
+                    return {"exists": True}
+            if len(users) < 1000:
+                break
+            page += 1
+
+    return {"exists": False}
