@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import httpx
 
+from services.mock_tests import generate_mock_test, grade_and_save_mock_test
 from services.rag import ingest_student_pdf
 from services.tutor import handle_tutor_message
 
@@ -102,6 +103,18 @@ class TutorMessageRequest(BaseModel):
 class TutorReportRequest(BaseModel):
     message_id: str
     reason: str
+
+
+class MockAnswerItem(BaseModel):
+    quiz_id: str
+    selected_index: int | None = None
+
+
+class MockSubmitRequest(BaseModel):
+    subject_id: str
+    unit_id: str | None = None
+    duration_seconds: int = 0
+    answers: list[MockAnswerItem]
 
 
 async def _verify_user_token(client: httpx.AsyncClient, authorization: str | None) -> str:
@@ -341,6 +354,10 @@ async def export_my_data(authorization: str | None = Header(default=None)):
             f"{SUPABASE_URL}/rest/v1/student_documents?user_id=eq.{user_id}&order=created_at.desc&select=*",
             headers=headers,
         )
+        mocks_resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/mock_test_attempts?user_id=eq.{user_id}&order=created_at.desc&select=*",
+            headers=headers,
+        )
         if profile_resp.status_code != 200 or progress_resp.status_code != 200:
             raise HTTPException(status_code=500, detail="Failed to export user data")
 
@@ -350,6 +367,7 @@ async def export_my_data(authorization: str | None = Header(default=None)):
             "progress": progress_resp.json(),
             "tutor_messages": tutor_resp.json() if tutor_resp.status_code == 200 else [],
             "documents": docs_resp.json() if docs_resp.status_code == 200 else [],
+            "mock_test_attempts": mocks_resp.json() if mocks_resp.status_code == 200 else [],
         }
 
 
@@ -360,6 +378,7 @@ async def delete_my_account(authorization: str | None = Header(default=None)):
         headers = _service_headers()
 
         for table in (
+            "mock_test_attempts",
             "student_doc_chunks",
             "student_documents",
             "tutor_reports",
@@ -600,6 +619,81 @@ async def delete_my_document(
         if resp.status_code not in (200, 204):
             raise HTTPException(status_code=resp.status_code, detail=resp.text)
         return {"ok": True, "deleted_document_id": document_id}
+
+
+# --- Phase 7: Timed Mock Tests (Zero-LLM Server-Graded) ---
+
+@app.get("/mock-tests/questions")
+async def get_mock_test_questions(
+    subject_id: str,
+    unit_id: str | None = None,
+    limit: int = 15,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        profile = await _require_onboarded(client, user_id)
+        is_admin = profile.get("role") in ("admin", "reviewer")
+
+        try:
+            return await generate_mock_test(
+                client=client,
+                supabase_url=SUPABASE_URL,
+                service_headers=_service_headers(),
+                subject_id=subject_id,
+                unit_id=unit_id,
+                limit=limit,
+                is_admin=is_admin,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/mock-tests/submit")
+async def submit_mock_test(
+    payload: MockSubmitRequest,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        profile = await _require_onboarded(client, user_id)
+        is_admin = profile.get("role") in ("admin", "reviewer")
+
+        try:
+            return await grade_and_save_mock_test(
+                client=client,
+                supabase_url=SUPABASE_URL,
+                service_headers=_service_headers(),
+                user_id=user_id,
+                subject_id=payload.subject_id,
+                unit_id=payload.unit_id,
+                answers=[a.model_dump() for a in payload.answers],
+                duration_seconds=payload.duration_seconds,
+                is_admin=is_admin,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/mock-tests/history")
+async def get_mock_test_history(authorization: str | None = Header(default=None)):
+    async with httpx.AsyncClient(timeout=15) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        headers = _service_headers()
+
+        resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/mock_test_attempts"
+            f"?user_id=eq.{user_id}&order=created_at.desc&limit=15&select=*",
+            headers=headers,
+        )
+        if resp.status_code != 200:
+            raise HTTPException(status_code=resp.status_code, detail=resp.text)
+        return {"attempts": resp.json()}
 
 
 # --- Phase 4 + 6: Guided AI Tutor Endpoints ---

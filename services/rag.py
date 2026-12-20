@@ -7,9 +7,9 @@ from services.embeddings import get_embedding
 
 MAX_FILE_BYTES = 5 * 1024 * 1024  # 5 MB
 MAX_PAGES = 40
-MAX_CHUNKS_PER_DOC = 80
+MAX_CHUNKS_PER_DOC = 140
 MAX_DOCS_PER_USER = 5
-CHUNK_SIZE = 850
+CHUNK_SIZE = 1100
 CHUNK_OVERLAP = 120
 
 
@@ -202,3 +202,4 @@ async def retrieve_student_chunks(
         return []
     rows = resp.json()
     return rows if isinstance(rows, list) else []
+
