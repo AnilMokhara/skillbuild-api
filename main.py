@@ -10,6 +10,7 @@ import httpx
 from services.exam_grader import build_r23_exam_prompts, grade_descriptive_answer
 from services.mock_tests import generate_mock_test, grade_and_save_mock_test
 from services.rag import ingest_student_pdf
+from services.admin_ops import delete_qa_cache_entry, delete_tutor_report, list_qa_cache, list_tutor_reports
 from services.tutor import handle_tutor_message
 
 
@@ -564,6 +565,64 @@ async def admin_approve_topic(
             raise HTTPException(status_code=500, detail="Failed to approve topic content")
 
         return {"ok": True, "topic_id": topic_id, "approved_at": now_iso}
+
+
+# --- Phase 8: Admin Moderation (Tutor Reports & Semantic Cache Hygiene) ---
+
+@app.get("/admin/reports")
+async def admin_get_reports(authorization: str | None = Header(default=None)):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_admin(client, user_id)
+        try:
+            reports = await list_tutor_reports(client, SUPABASE_URL, _service_headers())
+            return {"reports": reports}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.delete("/admin/reports/{report_id}")
+async def admin_delete_report(
+    report_id: str,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_admin(client, user_id)
+        try:
+            return await delete_tutor_report(client, SUPABASE_URL, _service_headers(), report_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/admin/cache")
+async def admin_get_cache(authorization: str | None = Header(default=None)):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_admin(client, user_id)
+        try:
+            entries = await list_qa_cache(client, SUPABASE_URL, _service_headers())
+            return {"entries": entries}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.delete("/admin/cache/{cache_id}")
+async def admin_delete_cache(
+    cache_id: str,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_admin(client, user_id)
+        try:
+            return await delete_qa_cache_entry(client, SUPABASE_URL, _service_headers(), cache_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
 
 
 # --- Phase 6: Private Student PDF Uploads (RAG) ---
