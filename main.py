@@ -65,8 +65,9 @@ app.add_middleware(
 
 
 class ProfileUpdate(BaseModel):
-    regulation: str
-    semester: int
+    username: str | None = None
+    regulation: str = "R23"
+    semester: int = 4
     consent_accepted: bool
     is_adult: bool = True
     consent_version: str = "v1.0"
@@ -230,6 +231,7 @@ async def upsert_profile(
             headers=headers,
             json={
                 "id": user_id,
+                **({"username": payload.username.strip()[:60]} if payload.username and payload.username.strip() else {}),
                 "regulation": payload.regulation,
                 "semester": payload.semester,
                 "consent_accepted": payload.consent_accepted,
