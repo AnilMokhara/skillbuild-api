@@ -9,7 +9,7 @@ import httpx
 
 from services.exam_grader import build_r23_exam_prompts, grade_descriptive_answer
 from services.mock_tests import generate_mock_test, grade_and_save_mock_test
-from services.rag import ingest_student_pdf
+from services.rag import ingest_student_file
 from services.admin_ops import delete_qa_cache_entry, delete_tutor_report, list_qa_cache, list_tutor_reports
 from services.tutor import handle_tutor_message
 
@@ -117,6 +117,10 @@ class MockSubmitRequest(BaseModel):
     unit_id: str | None = None
     duration_seconds: int = 0
     answers: list[MockAnswerItem]
+
+
+class SubjectPrefsUpdate(BaseModel):
+    selected_subject_ids: list[str]
 
 
 class ExamGradeRequest(BaseModel):
@@ -243,10 +247,24 @@ async def upsert_profile(
 async def get_catalog(authorization: str | None = Header(default=None)):
     async with httpx.AsyncClient(timeout=15) as client:
         user_id = await _verify_user_token(client, authorization)
-        await _require_onboarded(client, user_id)
+        profile = await _require_onboarded(client, user_id)
         headers = _service_headers()
+        semester = int(profile.get("semester") or 4)
 
-        subjects_resp = await client.get(f"{SUPABASE_URL}/rest/v1/subjects?select=*", headers=headers)
+        subjects_resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/subjects?semester=eq.{semester}&select=*",
+            headers=headers,
+        )
+        if subjects_resp.status_code != 200:
+            subjects_resp = await client.get(
+                f"{SUPABASE_URL}/rest/v1/subjects?select=*",
+                headers=headers,
+            )
+
+        hidden_resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/user_hidden_subjects?user_id=eq.{user_id}&select=subject_id",
+            headers=headers,
+        )
         units_resp = await client.get(f"{SUPABASE_URL}/rest/v1/units?select=*", headers=headers)
         topics_resp = await client.get(f"{SUPABASE_URL}/rest/v1/topics?select=*", headers=headers)
 
@@ -254,10 +272,124 @@ async def get_catalog(authorization: str | None = Header(default=None)):
             if resp.status_code != 200:
                 raise HTTPException(status_code=resp.status_code, detail=resp.text)
 
+        all_sem_subjects = subjects_resp.json()
+        hidden_ids = (
+            {str(r["subject_id"]) for r in hidden_resp.json()}
+            if hidden_resp.status_code == 200
+            else set()
+        )
+        visible_subjects = [s for s in all_sem_subjects if str(s["id"]) not in hidden_ids]
+        # Safeguard: if everything was hidden, fall back to showing all semester subjects
+        if not visible_subjects and all_sem_subjects:
+            visible_subjects = all_sem_subjects
+
+        visible_subject_ids = {str(s["id"]) for s in visible_subjects}
+        visible_subject_codes = {str(s.get("code") or "") for s in visible_subjects}
+
+        all_units = units_resp.json()
+        visible_units = [
+            u for u in all_units
+            if str(u.get("subject_id") or "") in visible_subject_ids
+            or (u.get("subject_code") and str(u.get("subject_code")) in visible_subject_codes)
+        ]
+        visible_unit_ids = {str(u["id"]) for u in visible_units}
+
+        all_topics = topics_resp.json()
+        visible_topics = [
+            t for t in all_topics if str(t.get("unit_id") or "") in visible_unit_ids
+        ]
+
         return {
-            "subjects": subjects_resp.json(),
-            "units": units_resp.json(),
-            "topics": topics_resp.json(),
+            "semester": semester,
+            "total_semester_subjects": len(all_sem_subjects),
+            "hidden_count": max(0, len(all_sem_subjects) - len(visible_subjects)),
+            "subjects": visible_subjects,
+            "units": visible_units,
+            "topics": visible_topics,
+        }
+
+
+@app.get("/me/subjects")
+async def get_my_subject_preferences(authorization: str | None = Header(default=None)):
+    async with httpx.AsyncClient(timeout=15) as client:
+        user_id = await _verify_user_token(client, authorization)
+        profile = await _require_onboarded(client, user_id)
+        headers = _service_headers()
+        semester = int(profile.get("semester") or 4)
+
+        subj_resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/subjects?semester=eq.{semester}&select=*",
+            headers=headers,
+        )
+        if subj_resp.status_code != 200:
+            raise HTTPException(status_code=subj_resp.status_code, detail=subj_resp.text)
+
+        hidden_resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/user_hidden_subjects?user_id=eq.{user_id}&select=subject_id",
+            headers=headers,
+        )
+        hidden_ids = (
+            {str(r["subject_id"]) for r in hidden_resp.json()}
+            if hidden_resp.status_code == 200
+            else set()
+        )
+
+        subjects = []
+        for s_row in subj_resp.json():
+            sid = str(s_row["id"])
+            subjects.append({**s_row, "selected": sid not in hidden_ids})
+
+        subjects.sort(key=lambda x: (str(x.get("category") or ""), str(x.get("code") or "")))
+        return {"semester": semester, "subjects": subjects}
+
+
+@app.put("/me/subjects")
+async def update_my_subject_preferences(
+    payload: SubjectPrefsUpdate,
+    authorization: str | None = Header(default=None),
+):
+    selected_set = {str(x).strip() for x in payload.selected_subject_ids if str(x).strip()}
+    if not selected_set:
+        raise HTTPException(status_code=400, detail="Please keep at least one subject selected.")
+
+    async with httpx.AsyncClient(timeout=15) as client:
+        user_id = await _verify_user_token(client, authorization)
+        profile = await _require_onboarded(client, user_id)
+        headers = _service_headers()
+        semester = int(profile.get("semester") or 4)
+
+        subj_resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/subjects?semester=eq.{semester}&select=id",
+            headers=headers,
+        )
+        if subj_resp.status_code != 200:
+            raise HTTPException(status_code=subj_resp.status_code, detail=subj_resp.text)
+
+        sem_ids = [str(r["id"]) for r in subj_resp.json()]
+        valid_selected = [sid for sid in sem_ids if sid in selected_set]
+        if not valid_selected:
+            raise HTTPException(status_code=400, detail="Select at least one valid Semester subject.")
+
+        to_hide = [sid for sid in sem_ids if sid not in selected_set]
+
+        # Clear existing hidden rows for this user, then insert unchecked ones
+        await client.delete(
+            f"{SUPABASE_URL}/rest/v1/user_hidden_subjects?user_id=eq.{user_id}",
+            headers=headers,
+        )
+        if to_hide:
+            ins = await client.post(
+                f"{SUPABASE_URL}/rest/v1/user_hidden_subjects",
+                headers={**headers, "Content-Type": "application/json"},
+                json=[{"user_id": user_id, "subject_id": sid} for sid in to_hide],
+            )
+            if ins.status_code not in (200, 201):
+                raise HTTPException(status_code=ins.status_code, detail=ins.text)
+
+        return {
+            "ok": True,
+            "visible_count": len(valid_selected),
+            "hidden_count": len(to_hide),
         }
 
 
@@ -392,6 +524,7 @@ async def delete_my_account(authorization: str | None = Header(default=None)):
         headers = _service_headers()
 
         for table in (
+            "user_hidden_subjects",
             "exam_answer_attempts",
             "mock_test_attempts",
             "student_doc_chunks",
@@ -648,31 +781,30 @@ async def list_my_documents(authorization: str | None = Header(default=None)):
 async def upload_my_document(
     file: UploadFile = File(...),
     authorization: str | None = Header(default=None),
+    x_user_gemini_key: str | None = Header(default=None, alias="X-User-Gemini-Key"),
 ):
-    filename = file.filename or "notes.pdf"
-    if not filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only .pdf files are supported.")
-
-    pdf_bytes = await file.read()
+    filename = file.filename or "study_file"
+    file_bytes = await file.read()
     async with httpx.AsyncClient(timeout=90) as client:
         user_id = await _verify_user_token(client, authorization)
         await _require_onboarded(client, user_id)
         headers = _service_headers()
 
         try:
-            doc = await ingest_student_pdf(
+            doc = await ingest_student_file(
                 client=client,
                 supabase_url=SUPABASE_URL,
                 service_headers=headers,
                 user_id=user_id,
                 filename=filename,
-                pdf_bytes=pdf_bytes,
+                file_bytes=file_bytes,
+                user_gemini_key=x_user_gemini_key,
             )
             return {"ok": True, "document": doc}
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"PDF indexing failed: {exc}")
+            raise HTTPException(status_code=500, detail=f"File indexing failed: {exc}")
 
 
 @app.delete("/documents/{document_id}")

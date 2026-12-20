@@ -61,6 +61,15 @@ def _is_cacheable(question: str, has_history: bool) -> bool:
     return True
 
 
+
+def _format_citation_label(chunk: dict) -> str:
+    fname = str(chunk.get("filename") or "file")
+    ulabel = str(chunk.get("unit_label") or "p.")
+    pnum = int(chunk.get("page_number") or 1)
+    if ulabel.lower() == "image":
+        return f"{fname}, Image"
+    return f"{fname}, {ulabel} {pnum}"
+
 def _build_system_prompt(
     topic_name: str,
     note: dict | None,
@@ -84,15 +93,15 @@ def _build_system_prompt(
     if use_my_pdfs:
         if rag_chunks:
             formatted_chunks = "\n\n".join(
-                f"[{c['filename']}, p. {c['page_number']}]\n{c['content']}"
+                f"[{_format_citation_label(c)}]\n{c['content']}"
                 for c in rag_chunks
             )
             rag_context = (
-                "\nSTUDENT'S UPLOADED PDF EXCERPTS (highest priority source):\n"
+                "\nSTUDENT'S UPLOADED FILE EXCERPTS (highest priority source):\n"
                 f"{formatted_chunks}\n\n"
                 "CITATION RULES:\n"
                 "- Ground your answer primarily in the student's uploaded PDF excerpts above.\n"
-                "- Cite exact sources inline using the format `[filename.pdf, p. X]` whenever you use a fact, formula, or definition from an excerpt.\n"
+                "- Cite exact sources inline using the exact bracket label shown above (e.g. `[file.pdf, p. X]`, `[deck.pptx, Slide X]`, or `[photo.jpg, Image]`) whenever you use a fact, formula, or definition from an excerpt.\n"
                 "- NEVER invent page numbers or cite a file/page not shown above.\n"
                 "- If the uploaded excerpts only partially answer the question, clearly note what came from their PDF and what is general R23 explanation.\n"
             )
@@ -265,13 +274,15 @@ async def handle_tutor_message(
             )
             seen_cites: set[tuple[str, int]] = set()
             for c in rag_chunks:
-                key = (str(c["filename"]), int(c["page_number"]))
+                key = (str(c["filename"]), str(c.get("unit_label") or "p."), int(c["page_number"]))
                 if key not in seen_cites:
                     seen_cites.add(key)
                     citations.append(
                         {
                             "filename": key[0],
-                            "page_number": key[1],
+                            "unit_label": key[1],
+                            "file_type": str(c.get("file_type") or "pdf"),
+                            "page_number": key[2],
                             "similarity": round(float(c.get("similarity", 0.0)), 3),
                         }
                     )
