@@ -5,6 +5,7 @@ from services.ai_router import TaskType, check_prompt_injection, route_chat
 from services.cache import lookup_semantic_cache, save_semantic_cache
 from services.embeddings import get_embedding
 from services.pii_scrubber import scrub_pii
+from services.rag import retrieve_student_chunks
 
 TutorMode = Literal["beginner", "exam"]
 
@@ -65,6 +66,8 @@ def _build_system_prompt(
     note: dict | None,
     mode: TutorMode,
     just_explain: bool,
+    rag_chunks: list[dict] | None = None,
+    use_my_pdfs: bool = False,
 ) -> str:
     notes_context = ""
     if note:
@@ -76,6 +79,29 @@ def _build_system_prompt(
             f"Definition: {definition}\n"
             f"Key points:\n{points_txt}\n"
         )
+
+    rag_context = ""
+    if use_my_pdfs:
+        if rag_chunks:
+            formatted_chunks = "\n\n".join(
+                f"[{c['filename']}, p. {c['page_number']}]\n{c['content']}"
+                for c in rag_chunks
+            )
+            rag_context = (
+                "\nSTUDENT'S UPLOADED PDF EXCERPTS (highest priority source):\n"
+                f"{formatted_chunks}\n\n"
+                "CITATION RULES:\n"
+                "- Ground your answer primarily in the student's uploaded PDF excerpts above.\n"
+                "- Cite exact sources inline using the format `[filename.pdf, p. X]` whenever you use a fact, formula, or definition from an excerpt.\n"
+                "- NEVER invent page numbers or cite a file/page not shown above.\n"
+                "- If the uploaded excerpts only partially answer the question, clearly note what came from their PDF and what is general R23 explanation.\n"
+            )
+        else:
+            rag_context = (
+                "\nNOTE ON STUDENT'S PDFs: The student enabled 'Use My PDFs', but no matching passages were found "
+                "in their uploaded PDFs for this question. Briefly inform them that no matching passage was found "
+                "in their uploaded notes, then answer clearly using the R23 syllabus reference.\n"
+            )
 
     if mode == "exam":
         style_rules = (
@@ -108,7 +134,7 @@ def _build_system_prompt(
         "If something is ambiguous or uncertain, say so honestly.\n"
         "- When a diagram helps (ER diagram, decision tree, B-tree, pipeline), you may include a clean ```mermaid``` block.\n"
         "- Keep responses concise, structured with markdown bullets/bolding, and easy to read on mobile."
-        f"{notes_context}"
+        f"{notes_context}{rag_context}"
     )
 
 
@@ -160,6 +186,8 @@ async def handle_tutor_message(
     mode: TutorMode = "beginner",
     just_explain: bool = False,
     user_gemini_key: str | None = None,
+    use_my_pdfs: bool = False,
+    document_ids: list[str] | None = None,
 ) -> dict:
     raw_q = question.strip()
     if not raw_q:
@@ -175,6 +203,7 @@ async def handle_tutor_message(
             "model": "distress_guard",
             "cached": False,
             "message_id": None,
+            "citations": [],
         }
 
     # 2. Prompt-injection filter via Groq Prompt Guard
@@ -189,6 +218,7 @@ async def handle_tutor_message(
             "model": "llama-prompt-guard-2-22m",
             "cached": False,
             "message_id": None,
+            "citations": [],
         }
 
     # 3. Strip personal identifiers before touching external APIs or cache
@@ -218,11 +248,42 @@ async def handle_tutor_message(
     )
     history = list(reversed(hist_resp.json())) if hist_resp.status_code == 200 else []
 
+    # 5. Private RAG retrieval (bypasses shared cache completely for privacy)
+    rag_chunks: list[dict] = []
+    citations: list[dict] = []
+    if use_my_pdfs:
+        try:
+            rag_chunks = await retrieve_student_chunks(
+                client=client,
+                supabase_url=supabase_url,
+                service_headers=service_headers,
+                user_id=user_id,
+                question=f"{topic_name}: {clean_q}",
+                document_ids=document_ids,
+                match_count=4,
+                min_similarity=0.35,
+            )
+            seen_cites: set[tuple[str, int]] = set()
+            for c in rag_chunks:
+                key = (str(c["filename"]), int(c["page_number"]))
+                if key not in seen_cites:
+                    seen_cites.add(key)
+                    citations.append(
+                        {
+                            "filename": key[0],
+                            "page_number": key[1],
+                            "similarity": round(float(c.get("similarity", 0.0)), 3),
+                        }
+                    )
+        except Exception:
+            rag_chunks = []
+            citations = []
+
     cache_mode = f"{mode}_{'direct' if just_explain else 'guided'}"
-    cacheable = _is_cacheable(clean_q, has_history=bool(history))
+    cacheable = (not use_my_pdfs) and _is_cacheable(clean_q, has_history=bool(history))
     embedding: list[float] | None = None
 
-    # 5. Semantic Q&A Cache lookup (Cloudflare bge-m3 + Supabase pgvector)
+    # 6. Shared Semantic Q&A Cache lookup (only when NOT using private PDFs)
     if cacheable and not (user_gemini_key and user_gemini_key.strip()):
         try:
             embedding = await get_embedding(client, clean_q)
@@ -250,12 +311,20 @@ async def handle_tutor_message(
                     "model": str(hit.get("model") or "cached"),
                     "cached": True,
                     "message_id": msg_id,
+                    "citations": [],
                 }
         except Exception:
-            embedding = None  # Degrade gracefully to live router
+            embedding = None
 
-    # 6. Live 4-Key Router call with conversation history
-    system_prompt = _build_system_prompt(topic_name, note, mode, just_explain)
+    # 7. Live 4-Key Router call with conversation history + optional RAG context
+    system_prompt = _build_system_prompt(
+        topic_name=topic_name,
+        note=note,
+        mode=mode,
+        just_explain=just_explain,
+        rag_chunks=rag_chunks,
+        use_my_pdfs=use_my_pdfs,
+    )
     if history:
         turns = "\n".join(
             f"{'Student' if m['role'] == 'user' else 'Tutor'}: {str(m['content'])[:600]}"
@@ -273,10 +342,10 @@ async def handle_tutor_message(
         user_prompt=user_prompt,
         max_tokens=1100,
         user_gemini_key=user_gemini_key,
-        skip_scrub=True,  # Already scrubbed above
+        skip_scrub=True,
     )
 
-    # 7. Best-effort save to Semantic Q&A Cache for future students
+    # 8. Best-effort save to shared Semantic Cache (never when private PDFs were used)
     if cacheable:
         try:
             if embedding is None:
@@ -296,7 +365,7 @@ async def handle_tutor_message(
         except Exception:
             pass
 
-    # 8. Persist user + assistant messages to tutor_messages
+    # 9. Persist user + assistant messages to tutor_messages
     await _save_message(client, supabase_url, service_headers, user_id, topic_id, "user", clean_q, mode)
     msg_id = await _save_message(
         client,
@@ -318,4 +387,5 @@ async def handle_tutor_message(
         "model": routed["model"],
         "cached": False,
         "message_id": msg_id,
+        "citations": citations,
     }

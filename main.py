@@ -2,11 +2,12 @@
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, File, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import httpx
 
+from services.rag import ingest_student_pdf
 from services.tutor import handle_tutor_message
 
 
@@ -94,6 +95,8 @@ class TutorMessageRequest(BaseModel):
     question: str
     mode: Literal["beginner", "exam"] = "beginner"
     just_explain: bool = False
+    use_my_pdfs: bool = False
+    document_ids: list[str] | None = None
 
 
 class TutorReportRequest(BaseModel):
@@ -334,6 +337,10 @@ async def export_my_data(authorization: str | None = Header(default=None)):
             f"{SUPABASE_URL}/rest/v1/tutor_messages?user_id=eq.{user_id}&order=created_at.asc&select=*",
             headers=headers,
         )
+        docs_resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/student_documents?user_id=eq.{user_id}&order=created_at.desc&select=*",
+            headers=headers,
+        )
         if profile_resp.status_code != 200 or progress_resp.status_code != 200:
             raise HTTPException(status_code=500, detail="Failed to export user data")
 
@@ -342,6 +349,7 @@ async def export_my_data(authorization: str | None = Header(default=None)):
             "profile": profile_resp.json(),
             "progress": progress_resp.json(),
             "tutor_messages": tutor_resp.json() if tutor_resp.status_code == 200 else [],
+            "documents": docs_resp.json() if docs_resp.status_code == 200 else [],
         }
 
 
@@ -351,7 +359,14 @@ async def delete_my_account(authorization: str | None = Header(default=None)):
         user_id = await _verify_user_token(client, authorization)
         headers = _service_headers()
 
-        for table in ("tutor_reports", "tutor_messages", "ai_usage", "user_progress"):
+        for table in (
+            "student_doc_chunks",
+            "student_documents",
+            "tutor_reports",
+            "tutor_messages",
+            "ai_usage",
+            "user_progress",
+        ):
             await client.delete(
                 f"{SUPABASE_URL}/rest/v1/{table}?user_id=eq.{user_id}",
                 headers=headers,
@@ -518,7 +533,76 @@ async def admin_approve_topic(
         return {"ok": True, "topic_id": topic_id, "approved_at": now_iso}
 
 
-# --- Phase 4: Guided AI Tutor Endpoints ---
+# --- Phase 6: Private Student PDF Uploads (RAG) ---
+
+@app.get("/documents")
+async def list_my_documents(authorization: str | None = Header(default=None)):
+    async with httpx.AsyncClient(timeout=15) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        headers = _service_headers()
+
+        resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/student_documents"
+            f"?user_id=eq.{user_id}&order=created_at.desc&select=*",
+            headers=headers,
+        )
+        if resp.status_code != 200:
+            raise HTTPException(status_code=resp.status_code, detail=resp.text)
+        return {"documents": resp.json()}
+
+
+@app.post("/documents/upload")
+async def upload_my_document(
+    file: UploadFile = File(...),
+    authorization: str | None = Header(default=None),
+):
+    filename = file.filename or "notes.pdf"
+    if not filename.lower().endswith(".pdf"):
+        raise HTTPException(status_code=400, detail="Only .pdf files are supported.")
+
+    pdf_bytes = await file.read()
+    async with httpx.AsyncClient(timeout=90) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        headers = _service_headers()
+
+        try:
+            doc = await ingest_student_pdf(
+                client=client,
+                supabase_url=SUPABASE_URL,
+                service_headers=headers,
+                user_id=user_id,
+                filename=filename,
+                pdf_bytes=pdf_bytes,
+            )
+            return {"ok": True, "document": doc}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"PDF indexing failed: {exc}")
+
+
+@app.delete("/documents/{document_id}")
+async def delete_my_document(
+    document_id: str,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        headers = _service_headers()
+
+        resp = await client.delete(
+            f"{SUPABASE_URL}/rest/v1/student_documents?id=eq.{document_id}&user_id=eq.{user_id}",
+            headers=headers,
+        )
+        if resp.status_code not in (200, 204):
+            raise HTTPException(status_code=resp.status_code, detail=resp.text)
+        return {"ok": True, "deleted_document_id": document_id}
+
+
+# --- Phase 4 + 6: Guided AI Tutor Endpoints ---
 
 @app.get("/tutor/history/{topic_id}")
 async def get_tutor_history(
@@ -546,12 +630,11 @@ async def post_tutor_message(
     authorization: str | None = Header(default=None),
     x_user_gemini_key: str | None = Header(default=None, alias="X-User-Gemini-Key"),
 ):
-    async with httpx.AsyncClient(timeout=45) as client:
+    async with httpx.AsyncClient(timeout=60) as client:
         user_id = await _verify_user_token(client, authorization)
         await _require_onboarded(client, user_id)
         headers = _service_headers()
 
-        # 5-second anti-spam cooldown (no hard daily cap)
         cd_resp = await client.post(
             f"{SUPABASE_URL}/rest/v1/rpc/check_ai_cooldown",
             headers={**headers, "Content-Type": "application/json"},
@@ -574,6 +657,8 @@ async def post_tutor_message(
                 mode=payload.mode,
                 just_explain=payload.just_explain,
                 user_gemini_key=x_user_gemini_key,
+                use_my_pdfs=payload.use_my_pdfs,
+                document_ids=payload.document_ids,
             )
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
