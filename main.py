@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import httpx
 
+from services.exam_grader import build_r23_exam_prompts, grade_descriptive_answer
 from services.mock_tests import generate_mock_test, grade_and_save_mock_test
 from services.rag import ingest_student_pdf
 from services.tutor import handle_tutor_message
@@ -115,6 +116,13 @@ class MockSubmitRequest(BaseModel):
     unit_id: str | None = None
     duration_seconds: int = 0
     answers: list[MockAnswerItem]
+
+
+class ExamGradeRequest(BaseModel):
+    topic_id: str
+    marks_max: Literal[2, 5, 10] = 5
+    question: str
+    student_answer: str
 
 
 async def _verify_user_token(client: httpx.AsyncClient, authorization: str | None) -> str:
@@ -358,6 +366,10 @@ async def export_my_data(authorization: str | None = Header(default=None)):
             f"{SUPABASE_URL}/rest/v1/mock_test_attempts?user_id=eq.{user_id}&order=created_at.desc&select=*",
             headers=headers,
         )
+        exams_resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/exam_answer_attempts?user_id=eq.{user_id}&order=created_at.desc&select=*",
+            headers=headers,
+        )
         if profile_resp.status_code != 200 or progress_resp.status_code != 200:
             raise HTTPException(status_code=500, detail="Failed to export user data")
 
@@ -368,6 +380,7 @@ async def export_my_data(authorization: str | None = Header(default=None)):
             "tutor_messages": tutor_resp.json() if tutor_resp.status_code == 200 else [],
             "documents": docs_resp.json() if docs_resp.status_code == 200 else [],
             "mock_test_attempts": mocks_resp.json() if mocks_resp.status_code == 200 else [],
+            "exam_answer_attempts": exams_resp.json() if exams_resp.status_code == 200 else [],
         }
 
 
@@ -378,6 +391,7 @@ async def delete_my_account(authorization: str | None = Header(default=None)):
         headers = _service_headers()
 
         for table in (
+            "exam_answer_attempts",
             "mock_test_attempts",
             "student_doc_chunks",
             "student_documents",
@@ -621,7 +635,7 @@ async def delete_my_document(
         return {"ok": True, "deleted_document_id": document_id}
 
 
-# --- Phase 7: Timed Mock Tests (Zero-LLM Server-Graded) ---
+# --- Phase 7B: Timed Mock Tests (Zero-LLM Server-Graded) ---
 
 @app.get("/mock-tests/questions")
 async def get_mock_test_questions(
@@ -689,6 +703,102 @@ async def get_mock_test_history(authorization: str | None = Header(default=None)
         resp = await client.get(
             f"{SUPABASE_URL}/rest/v1/mock_test_attempts"
             f"?user_id=eq.{user_id}&order=created_at.desc&limit=15&select=*",
+            headers=headers,
+        )
+        if resp.status_code != 200:
+            raise HTTPException(status_code=resp.status_code, detail=resp.text)
+        return {"attempts": resp.json()}
+
+
+# --- Phase 7C: Descriptive 2/5/10-Mark R23 Exam Grader ---
+
+@app.get("/exam/prompts/{topic_id}")
+async def get_exam_prompts(
+    topic_id: str,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        user_id = await _verify_user_token(client, authorization)
+        profile = await _require_onboarded(client, user_id)
+        is_admin = profile.get("role") in ("admin", "reviewer")
+
+        try:
+            return await build_r23_exam_prompts(
+                client=client,
+                supabase_url=SUPABASE_URL,
+                service_headers=_service_headers(),
+                topic_id=topic_id,
+                is_admin=is_admin,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/exam/grade")
+async def post_exam_grade(
+    payload: ExamGradeRequest,
+    authorization: str | None = Header(default=None),
+    x_user_gemini_key: str | None = Header(default=None, alias="X-User-Gemini-Key"),
+):
+    async with httpx.AsyncClient(timeout=60) as client:
+        user_id = await _verify_user_token(client, authorization)
+        profile = await _require_onboarded(client, user_id)
+        is_admin = profile.get("role") in ("admin", "reviewer")
+        headers = _service_headers()
+
+        cd_resp = await client.post(
+            f"{SUPABASE_URL}/rest/v1/rpc/check_ai_cooldown",
+            headers={**headers, "Content-Type": "application/json"},
+            json={"p_user": user_id, "p_cooldown_seconds": 5},
+        )
+        if cd_resp.status_code == 200 and cd_resp.json() is False:
+            raise HTTPException(
+                status_code=429,
+                detail="Please wait a few seconds before submitting another answer for grading.",
+            )
+
+        try:
+            return await grade_descriptive_answer(
+                client=client,
+                supabase_url=SUPABASE_URL,
+                service_headers=headers,
+                user_id=user_id,
+                topic_id=payload.topic_id,
+                marks_max=payload.marks_max,
+                question=payload.question,
+                student_answer=payload.student_answer,
+                user_gemini_key=x_user_gemini_key,
+                is_admin=is_admin,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError:
+            raise HTTPException(
+                status_code=503,
+                detail="All free AI providers are temporarily busy. Please try again in a minute, or add your own free Gemini key in Settings.",
+            )
+
+
+@app.get("/exam/history")
+async def get_exam_history(
+    topic_id: str | None = None,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        headers = _service_headers()
+
+        query = f"user_id=eq.{user_id}&order=created_at.desc&limit=15&select=*"
+        if topic_id:
+            query += f"&topic_id=eq.{topic_id}"
+
+        resp = await client.get(
+            f"{SUPABASE_URL}/rest/v1/exam_answer_attempts?{query}",
             headers=headers,
         )
         if resp.status_code != 200:
