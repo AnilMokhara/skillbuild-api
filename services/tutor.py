@@ -291,7 +291,7 @@ async def handle_tutor_message(
             citations = []
 
     cache_mode = f"{mode}_{'direct' if just_explain else 'guided'}"
-    cacheable = (not use_my_pdfs) and _is_cacheable(clean_q, has_history=bool(history))
+    cacheable = False  # Cross-user semantic cache disabled for per-student personalization
     embedding: list[float] | None = None
 
     # 6. Shared Semantic Q&A Cache lookup (only when NOT using private PDFs)

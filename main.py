@@ -12,6 +12,8 @@ from services.mock_tests import generate_mock_test, grade_and_save_mock_test
 from services.rag import ingest_student_file
 from services.admin_ops import delete_qa_cache_entry, delete_tutor_report, list_qa_cache, list_tutor_reports
 from services.tutor import handle_tutor_message
+from services.system_ops import get_admin_overview_stats, get_app_settings, update_app_settings
+from services.ai_manager import list_ai_review_logs, rollback_ai_review, run_ai_manager_review
 
 
 def _load_env_file() -> None:
@@ -792,6 +794,13 @@ async def upload_my_document(
         await _require_onboarded(client, user_id)
         headers = _service_headers()
 
+        settings = await get_app_settings(client, SUPABASE_URL, headers)
+        if not settings.get("uploads_enabled", True):
+            raise HTTPException(
+                status_code=503,
+                detail="Document uploads are temporarily paused by the administrator.",
+            )
+
         try:
             doc = await ingest_student_file(
                 client=client,
@@ -1032,6 +1041,19 @@ async def post_tutor_message(
         await _require_onboarded(client, user_id)
         headers = _service_headers()
 
+        settings = await get_app_settings(client, SUPABASE_URL, headers)
+        tutor_mode = settings.get("tutor_mode", "normal")
+        if tutor_mode == "paused":
+            raise HTTPException(
+                status_code=503,
+                detail="AI Tutor is temporarily paused. Study notes and mock tests remain available.",
+            )
+        if tutor_mode == "byok_only" and not (x_user_gemini_key and x_user_gemini_key.strip()):
+            raise HTTPException(
+                status_code=503,
+                detail="High-traffic mode is active. Add your own free Gemini API key in Settings to use the AI Tutor.",
+            )
+
         cd_resp = await client.post(
             f"{SUPABASE_URL}/rest/v1/rpc/check_ai_cooldown",
             headers={**headers, "Content-Type": "application/json"},
@@ -1123,3 +1145,116 @@ async def check_email_exists(payload: CheckEmailPayload):
             page += 1
 
     return {"exists": False}
+
+
+# --- Tier 1: Zero-PII Admin Operations, Provider Health, Controls & AI Manager ---
+
+class SystemSettingsUpdate(BaseModel):
+    tutor_mode: str | None = None
+    uploads_enabled: bool | None = None
+    site_notice: str | None = None
+
+
+class AiManagerRunRequest(BaseModel):
+    max_topics: int = 5
+    topic_id: str | None = None
+
+
+@app.get("/system/status")
+async def public_system_status():
+    async with httpx.AsyncClient(timeout=10) as client:
+        settings = await get_app_settings(client, SUPABASE_URL, _service_headers())
+        return {
+            "tutor_mode": settings.get("tutor_mode", "normal"),
+            "uploads_enabled": bool(settings.get("uploads_enabled", True)),
+            "site_notice": settings.get("site_notice", ""),
+            "updated_at": settings.get("updated_at"),
+        }
+
+
+@app.get("/admin/stats")
+async def admin_get_stats(authorization: str | None = Header(default=None)):
+    async with httpx.AsyncClient(timeout=25) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_admin(client, user_id)
+        try:
+            return await get_admin_overview_stats(client, SUPABASE_URL, _service_headers())
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to load admin stats: {exc}")
+
+
+@app.put("/admin/settings")
+async def admin_update_settings(
+    payload: SystemSettingsUpdate,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_admin(client, user_id)
+        try:
+            updated = await update_app_settings(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                tutor_mode=payload.tutor_mode,
+                uploads_enabled=payload.uploads_enabled,
+                site_notice=payload.site_notice,
+            )
+            return {"ok": True, "settings": updated}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/admin/ai-manager/logs")
+async def admin_get_ai_manager_logs(
+    limit: int = 30,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_admin(client, user_id)
+        logs = await list_ai_review_logs(client, SUPABASE_URL, _service_headers(), limit=limit)
+        return {"logs": logs}
+
+
+@app.post("/admin/ai-manager/run")
+async def admin_run_ai_manager(
+    payload: AiManagerRunRequest | None = None,
+    authorization: str | None = Header(default=None),
+):
+    req = payload or AiManagerRunRequest()
+    async with httpx.AsyncClient(timeout=120) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_admin(client, user_id)
+        try:
+            result = await run_ai_manager_review(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                reviewer_user_id=user_id,
+                max_topics=req.max_topics,
+                topic_id=req.topic_id,
+            )
+            return {"ok": True, **result}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"AI Manager run failed: {exc}")
+
+
+@app.post("/admin/ai-manager/rollback/{log_id}")
+async def admin_rollback_ai_manager(
+    log_id: str,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_admin(client, user_id)
+        try:
+            return await rollback_ai_review(client, SUPABASE_URL, _service_headers(), log_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))

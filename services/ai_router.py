@@ -1,4 +1,5 @@
-﻿import os
+import os
+import time
 from typing import Literal
 import httpx
 from services.pii_scrubber import scrub_pii
@@ -32,6 +33,48 @@ ROUTES: dict[TaskType, list[tuple[str, str]]] = {
 }
 
 
+async def _record_provider_metric(
+    client: httpx.AsyncClient,
+    *,
+    task: str,
+    provider: str,
+    model: str,
+    status: str,
+    is_fallback: bool,
+    latency_ms: int,
+    error_code: str | None = None,
+) -> None:
+    """Best-effort zero-PII provider telemetry. Never raises or blocks student answers."""
+    supabase_url = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+    secret_key = (
+        os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY") or ""
+    ).strip()
+    if not supabase_url or not secret_key:
+        return
+    try:
+        await client.post(
+            f"{supabase_url}/rest/v1/ai_provider_logs",
+            headers={
+                "apikey": secret_key,
+                "Authorization": f"Bearer {secret_key}",
+                "Content-Type": "application/json",
+                "Prefer": "return=minimal",
+            },
+            json={
+                "task": task,
+                "provider": provider,
+                "model": model,
+                "status": status,
+                "is_fallback": is_fallback,
+                "latency_ms": max(0, int(latency_ms)),
+                "error_code": (error_code[:60] if error_code else None),
+            },
+            timeout=3.0,
+        )
+    except Exception:
+        pass
+
+
 async def check_prompt_injection(client: httpx.AsyncClient, text: str) -> tuple[bool, float]:
     """Returns (is_safe, risk_score) using Groq llama-prompt-guard-2-22m. Fails open on error."""
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
@@ -39,7 +82,7 @@ async def check_prompt_injection(client: httpx.AsyncClient, text: str) -> tuple[
         return True, 0.0
     try:
         resp = await client.post(
-            "https://api.groq.com/openai/v1/chat/completions",
+            "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
             headers={
                 "Authorization": f"Bearer {groq_key}",
                 "Content-Type": "application/json",
@@ -74,7 +117,7 @@ async def _call_gemini(
         gen_config["responseMimeType"] = "application/json"
 
     resp = await client.post(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model}:generateContent",
         headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
         json={
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -152,40 +195,42 @@ async def route_chat(
         chain.append((provider, model, None))
 
     errors: list[str] = []
+    attempted = 0
     for provider, model, override_key in chain:
+        key = ""
+        if provider in ("gemini", "gemini_byok"):
+            key = override_key or os.getenv("GEMINI_API_KEY", "").strip()
+        elif provider == "groq":
+            key = os.getenv("GROQ_API_KEY", "").strip()
+        elif provider == "openrouter":
+            key = os.getenv("OPENROUTER_API_KEY", "").strip()
+
+        if not key:
+            continue
+
+        is_fallback = attempted > 0
+        attempted += 1
+        started = time.perf_counter()
+
         try:
             if provider in ("gemini", "gemini_byok"):
-                key = override_key or os.getenv("GEMINI_API_KEY", "").strip()
-                if not key:
-                    continue
                 answer = await _call_gemini(
                     client, key, model, system_prompt, clean_prompt, max_tokens, json_mode
                 )
-                return {"answer": answer, "provider": provider, "model": model}
-
-            if provider == "groq":
-                key = os.getenv("GROQ_API_KEY", "").strip()
-                if not key:
-                    continue
-                # Groq free tier enforces 8K TPM; keep prompt compact for failover safety
+            elif provider == "groq":
                 answer = await _call_openai_compat(
                     client,
-                    "https://api.groq.com/openai/v1",
+                    "[https://api.groq.com/openai/v1](https://api.groq.com/openai/v1)",
                     key,
                     model,
                     system_prompt,
                     clean_prompt[:6000],
                     max_tokens,
                 )
-                return {"answer": answer, "provider": provider, "model": model}
-
-            if provider == "openrouter":
-                key = os.getenv("OPENROUTER_API_KEY", "").strip()
-                if not key:
-                    continue
+            elif provider == "openrouter":
                 answer = await _call_openai_compat(
                     client,
-                    "https://openrouter.ai/api/v1",
+                    "[https://openrouter.ai/api/v1](https://openrouter.ai/api/v1)",
                     key,
                     model,
                     system_prompt,
@@ -197,9 +242,39 @@ async def route_chat(
                     },
                     extra_body={"provider": {"data_collection": "deny"}},
                 )
-                return {"answer": answer, "provider": provider, "model": model}
+            else:
+                continue
+
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            await _record_provider_metric(
+                client,
+                task=task,
+                provider=provider,
+                model=model,
+                status="ok",
+                is_fallback=is_fallback,
+                latency_ms=latency_ms,
+            )
+            return {"answer": answer, "provider": provider, "model": model}
 
         except Exception as exc:
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            if isinstance(exc, httpx.HTTPStatusError):
+                code = str(exc.response.status_code)
+                status = "rate_limited" if exc.response.status_code == 429 else "error"
+            else:
+                code = type(exc).__name__
+                status = "error"
+            await _record_provider_metric(
+                client,
+                task=task,
+                provider=provider,
+                model=model,
+                status=status,
+                is_fallback=is_fallback,
+                latency_ms=latency_ms,
+                error_code=code,
+            )
             errors.append(f"{provider}/{model}: {type(exc).__name__} ({str(exc)[:80]})")
             continue
 
