@@ -67,7 +67,7 @@ async def _record_provider_metric(
                 "status": status,
                 "is_fallback": is_fallback,
                 "latency_ms": max(0, int(latency_ms)),
-                "error_code": (error_code[:60] if error_code else None),
+                "error_code": (error_code[:200] if error_code else None),
             },
             timeout=3.0,
         )
@@ -263,8 +263,9 @@ async def route_chat(
                 code = str(exc.response.status_code)
                 status = "rate_limited" if exc.response.status_code == 429 else "error"
             else:
-                code = type(exc).__name__
+                code = f"{type(exc).__name__}: {str(exc)}"[:200]
                 status = "error"
+            print(f"[ai_router] {provider}/{model} failed: {code}", flush=True)
             await _record_provider_metric(
                 client,
                 task=task,

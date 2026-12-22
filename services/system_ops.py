@@ -158,9 +158,17 @@ def _aggregate_provider_logs(rows: list[dict], since_dt: datetime) -> dict:
     total_fallbacks = 0
 
     for row in rows:
-        created_raw = str(row.get("created_at") or "")
+        created_raw = str(row.get("created_at") or "").strip()
         try:
-            created_dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+            norm = created_raw.replace("Z", "+00:00")
+            if re.search(r"[+-]\d{2}$", norm):
+                norm = norm + ":00"
+            norm = re.sub(
+                r"\.(\d+)(?=[+-]\d{2}:\d{2}$)",
+                lambda m: "." + m.group(1)[:6].ljust(6, "0"),
+                norm,
+            )
+            created_dt = datetime.fromisoformat(norm)
         except Exception:
             continue
         if created_dt < since_dt:
@@ -241,7 +249,7 @@ async def get_admin_overview_stats(
     now = datetime.now(timezone.utc)
     since_24h = now - timedelta(hours=24)
     since_7d = now - timedelta(days=7)
-    since_7d_iso = since_7d.isoformat()
+    since_7d_iso = since_7d.strftime("%Y-%m-%dT%H:%M:%SZ")
 
     total_auth = await _count_auth_users(client, supabase_url, service_headers)
     onboarded = await _count_rows(client, supabase_url, service_headers, "profiles?select=id")
