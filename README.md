@@ -1,6 +1,6 @@
 # SkillBuild API
 
-Backend REST API for **SkillBuild** — an AI-powered study platform built for **Computer Science and related students (primarily B.Tech)**. Built with **FastAPI** and **Python**, it powers curriculum management, progress tracking, timed mock tests, AI-assisted exam grading, guided tutoring, semantic QA caching, document handling, and admin review workflows.
+Backend REST API for **SkillBuild** — an AI-powered study platform built for **Computer Science and related students (primarily B.Tech)**. Built with **FastAPI** and **Python**, it powers curriculum management, progress tracking, multi-format document ingestion & RAG, timed mock tests, AI-assisted exam grading, guided tutoring, semantic QA caching, and admin review workflows.
 
 **[Live API](https://skillbuild-api.onrender.com)** · **[Frontend App](https://skillbuild-web.vercel.app)** · **[Frontend Repository](https://github.com/AnilMokhara/skillbuild-web)**
 
@@ -8,7 +8,7 @@ Backend REST API for **SkillBuild** — an AI-powered study platform built for *
 
 ## Overview
 
-**SkillBuild API** serves as the server-side layer behind the [SkillBuild web application](https://skillbuild-web.vercel.app). It connects to **Supabase** (for authentication and database operations via REST) and routes AI requests through a modular backend service layer designed to scale cleanly across subjects, curricula, and CS/B.Tech learning tracks.
+**SkillBuild API** serves as the server-side layer behind the [SkillBuild web application](https://skillbuild-web.vercel.app). It connects to **Supabase** (Auth and PostgREST) and routes AI, vision, and embedding requests across **Gemini**, **Groq**, **OpenRouter**, and **Cloudflare** through a modular services layer designed to scale across CS and B.Tech subjects and curricula.
 
 ### Architecture
 
@@ -18,7 +18,8 @@ SkillBuild Web (Next.js App Router · Vercel)
         ▼
 SkillBuild API (FastAPI · Render)
    ├── Supabase Auth & REST API   (Token verification, profiles, content, cache, attempts)
-   ├── Modular Services Layer     (AI router, embeddings, RAG, grading, mock tests, PII scrubber)
+   ├── Multi-Provider AI Layer    (Gemini · Groq · OpenRouter · Cloudflare Embeddings)
+   ├── Multi-Format RAG Engine    (PDF · PPTX · DOCX · XLSX · Images with Vision failover)
    └── Admin Review & Operations  (Role-gated approvals, tutor reports, cache management)
 ```
 
@@ -27,14 +28,14 @@ SkillBuild API (FastAPI · Render)
 ## Key Features
 
 - **Role-Based Access Control:** Server-side Supabase bearer token verification (`_verify_user_token`), onboarding checks (`_require_onboarded`), and role guards (`_require_admin` restricting admin routes to `admin` and `reviewer` roles).
-- **4-Key AI Router:** Centralized request routing layer (`services/ai_router.py`) designed to manage AI calls cleanly across multiple keys.
-- **Semantic Caching & Embeddings:** Dedicated embedding generation (`services/embeddings.py`) and QA cache layer (`services/cache.py`) with admin inspection and deletion support.
-- **RAG & Study Documents:** Document listing, upload, deletion, and retrieval-augmented support (`services/rag.py`).
-- **Guided AI Tutor:** Topic-scoped chat history, message handling, and user answer reporting (`services/tutor.py`).
-- **Mock Tests & Exam Grading:** Timed MCQ test fetching/submission and topic-based exam prompt grading with attempt history (`services/mock_tests.py`, `services/exam_grader.py`). Non-admin users only receive `approved` study content; `admin` and `reviewer` roles can preview drafts.
-- **PII & Secret Redaction:** Regex-based scrubber (`services/pii_scrubber.py`) to redact sensitive strings such as API key patterns before downstream handling.
-- **Account Lifecycle & Portability:** Profile management, subject selection, progress tracking, full user data export, and account deletion endpoints.
-- **Optional User Key Support:** Exam grading supports an optional user-supplied Gemini API key via the `X-User-Gemini-Key` request header.
+- **Multi-Provider AI Router:** Centralized request routing (`services/ai_router.py`) supporting **Gemini**, **Groq**, and **OpenRouter** (with `WEB_ORIGIN` passed as `HTTP-Referer` for OpenRouter requests).
+- **Semantic Caching & Embeddings:** Dedicated embedding generation via **Cloudflare** (`services/embeddings.py`) and semantic QA caching (`services/cache.py`) with admin inspection and deletion.
+- **Multi-Format Documents & Image RAG:** Upload, parse, list, and delete **PDF**, **PPTX**, **DOCX**, **XLSX**, and **image** study materials (`services/rag.py`), including Gemini Vision with Groq Vision failover.
+- **Guided AI Tutor:** Topic-scoped conversation history, AI-powered Q&A, and response reporting (`services/tutor.py`).
+- **Mock Tests & Exam Grading:** Timed MCQ test fetching/submission and written exam grading with attempt history (`services/mock_tests.py`, `services/exam_grader.py`). Non-admin users only receive `approved` study content; `admin` and `reviewer` roles can preview drafts.
+- **PII & Secret Redaction:** Regex-based scrubber (`services/pii_scrubber.py`) to redact recognized secret key and sensitive patterns.
+- **Account Lifecycle & Portability:** Profile management, subject selection, progress tracking, data export, and account deletion endpoints.
+- **Optional User Key Support:** Exam grading accepts an optional user-supplied Gemini API key via the `X-User-Gemini-Key` header.
 
 ---
 
@@ -43,18 +44,21 @@ SkillBuild API (FastAPI · Render)
 | Layer | Technology |
 | :--- | :--- |
 | **Language** | Python 3.10+ |
-| **Framework** | FastAPI |
-| **HTTP Client** | `httpx` (async client for Supabase Auth & REST calls) |
+| **API Framework** | FastAPI `>=0.115.0`, Uvicorn (`uvicorn[standard]>=0.32.0`) |
+| **HTTP & Validation** | `httpx>=0.28.0`, `pydantic>=2.9.0`, `python-multipart>=0.0.12` |
+| **Document Parsing** | `pypdf>=5.0.0`, `python-pptx>=1.0.2`, `python-docx>=1.1.2`, `openpyxl>=3.1.5` |
 | **Database & Auth** | Supabase (Auth API & PostgREST) |
+| **AI & Vision Providers** | Gemini, Groq, OpenRouter (with Gemini/Groq Vision failover for image RAG) |
+| **Embeddings** | Cloudflare Workers AI (`CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`) |
 | **Hosting** | Render (Backend API) · Vercel (`skillbuild-web` frontend) |
 
-*(See [`requirements.txt`](./requirements.txt) for exact Python package dependencies and versions.)*
+*(Full dependency list in [`requirements.txt`](./requirements.txt).)*
 
 ---
 
 ## API Reference
 
-All endpoints are defined in [`main.py`](./main.py).
+All 32 routes are defined in [`main.py`](./main.py).
 
 ### Health & Authentication
 
@@ -83,7 +87,7 @@ All endpoints are defined in [`main.py`](./main.py).
 | Method | Endpoint | Description |
 | :--- | :--- | :--- |
 | `GET` | `/documents` | List uploaded study documents |
-| `POST` | `/documents/upload` | Upload a study document |
+| `POST` | `/documents/upload` | Upload a study document (PDF, PPTX, DOCX, XLSX, or image) |
 | `DELETE` | `/documents/{document_id}` | Delete an uploaded study document |
 
 ### Mock Tests & Exam Grading
@@ -132,13 +136,13 @@ skillbuild-api/
 ├── services/
 │   ├── __init__.py
 │   ├── admin_ops.py         # Admin tutor-report and QA cache operations
-│   ├── ai_router.py         # Multi-key AI routing layer
+│   ├── ai_router.py         # Gemini / Groq / OpenRouter AI routing layer
 │   ├── cache.py             # Semantic QA caching
-│   ├── embeddings.py        # Embedding generation
+│   ├── embeddings.py        # Cloudflare embedding generation
 │   ├── exam_grader.py       # Written exam prompt & grading service
 │   ├── mock_tests.py        # Mock test question loading & scoring
 │   ├── pii_scrubber.py      # Regex-based redaction for sensitive strings/keys
-│   ├── rag.py               # Retrieval-augmented generation helpers
+│   ├── rag.py               # Multi-format RAG & Gemini/Groq Vision failover
 │   └── tutor.py             # Guided AI tutor logic
 └── scripts/
     ├── debug_cache.py       # Local cache inspection utility
@@ -151,7 +155,7 @@ skillbuild-api/
 
 ## Security Design
 
-- **Environment-Based Secrets:** API keys and Supabase service credentials are read strictly from environment variables (never hardcoded or committed to Git).
+- **Environment-Based Secrets:** API keys and Supabase credentials are read strictly from environment variables (never hardcoded or committed to Git).
 - **Restricted CORS Policy:** `allow_origins` permits only `WEB_ORIGIN`, `http://localhost:3000`, and `http://127.0.0.1:3000` (no wildcard `"*"` origin).
 - **Server-Side Authorization:** Admin endpoints enforce `_verify_user_token` and `_require_admin` on the backend; `PUT /me/profile` writes an explicit allowlist so users cannot elevate their own `role`.
 - **Content Visibility Isolation:** Non-admin queries for mock tests and exam grading filter strictly to `status=eq.approved`.
@@ -165,7 +169,7 @@ skillbuild-api/
 
 - **Python 3.10+** (required for `X | Y` type union annotations) and `pip`
 - A **Supabase** project with Auth and schema tables configured
-- API credentials required by your AI providers (see `services/ai_router.py` and `services/embeddings.py`)
+- API credentials for **Gemini**, **Groq**, **OpenRouter**, and **Cloudflare** (for embeddings)
 
 ### 1. Clone and create a virtual environment
 
@@ -188,14 +192,39 @@ pip install -r requirements.txt
 
 ### 3. Configure environment variables
 
-Create a `.env` file in the project root (ignored by `.gitignore`).
+Create a `.env` file in the project root (ignored by `.gitignore`). `main.py` automatically loads `.env` values via `os.environ.setdefault(...)`.
+
+```env
+# Supabase & CORS
+SUPABASE_URL=your-supabase-project-url
+SUPABASE_PUBLISHABLE_KEY=your-supabase-publishable-key
+SUPABASE_SECRET_KEY=your-supabase-secret-key
+WEB_ORIGIN=http://localhost:3000
+
+# AI Router
+GEMINI_API_KEY=your-gemini-api-key
+GROQ_API_KEY=your-groq-api-key
+OPENROUTER_API_KEY=your-openrouter-api-key
+
+# Cloudflare Embeddings
+CLOUDFLARE_ACCOUNT_ID=your-cloudflare-account-id
+CLOUDFLARE_API_TOKEN=your-cloudflare-api-token
+```
 
 | Variable | Description |
 | :--- | :--- |
 | `SUPABASE_URL` | Your Supabase project URL |
-| `SUPABASE_SECRET_KEY` | Supabase server-side secret key (or `SUPABASE_SERVICE_ROLE_KEY` fallback) |
-| `WEB_ORIGIN` | Allowed frontend origin for CORS (defaults to `http://localhost:3000`) |
-| *AI provider keys* | Configure any provider keys referenced in `services/ai_router.py` and `services/embeddings.py` |
+| `SUPABASE_PUBLISHABLE_KEY` | Supabase public key (falls back to `SUPABASE_ANON_KEY`) |
+| `SUPABASE_SECRET_KEY` | Supabase server-side secret key (falls back to `SUPABASE_SERVICE_ROLE_KEY`) |
+| `WEB_ORIGIN` | Allowed frontend origin for CORS and OpenRouter `HTTP-Referer` (defaults to `http://localhost:3000`) |
+| `GEMINI_API_KEY` | Gemini API key for AI routing and vision RAG *(RAG also checks `GEMINI_API_KEY_1`, `GEMINI_API_KEY_2`, `GEMINI_KEY_1`, `GEMINI_KEY_2`, `GOOGLE_API_KEY`)* |
+| `GROQ_API_KEY` | Groq API key for AI routing and vision failover *(RAG also checks `GROQ_API_KEY_1`, `GROQ_KEY`)* |
+| `OPENROUTER_API_KEY` | OpenRouter API key for AI routing |
+| `CLOUDFLARE_ACCOUNT_ID` | Cloudflare account ID for embedding generation |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare API token for embedding generation |
+| `GEMINI_VISION_MODEL` *(optional)* | Override model name for Gemini Vision in `services/rag.py` |
+| `GEMINI_MODEL` *(optional)* | Fallback Gemini model override in `services/rag.py` |
+| `GROQ_VISION_MODEL` *(optional)* | Override model name for Groq Vision in `services/rag.py` |
 
 ### 4. Start the development server
 
