@@ -82,7 +82,7 @@ async def check_prompt_injection(client: httpx.AsyncClient, text: str) -> tuple[
         return True, 0.0
     try:
         resp = await client.post(
-            "[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)",
+            "https://api.groq.com/openai/v1/chat/completions",
             headers={
                 "Authorization": f"Bearer {groq_key}",
                 "Content-Type": "application/json",
@@ -117,7 +117,7 @@ async def _call_gemini(
         gen_config["responseMimeType"] = "application/json"
 
     resp = await client.post(
-        f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model}:generateContent",
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
         json={
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -220,7 +220,7 @@ async def route_chat(
             elif provider == "groq":
                 answer = await _call_openai_compat(
                     client,
-                    "[https://api.groq.com/openai/v1](https://api.groq.com/openai/v1)",
+                    "https://api.groq.com/openai/v1",
                     key,
                     model,
                     system_prompt,
@@ -230,7 +230,7 @@ async def route_chat(
             elif provider == "openrouter":
                 answer = await _call_openai_compat(
                     client,
-                    "[https://openrouter.ai/api/v1](https://openrouter.ai/api/v1)",
+                    "https://openrouter.ai/api/v1",
                     key,
                     model,
                     system_prompt,
