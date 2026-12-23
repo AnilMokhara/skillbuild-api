@@ -1,4 +1,5 @@
-﻿import os
+import asyncio
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -1284,6 +1285,7 @@ class CommTurnRequest(BaseModel):
     content: str
     duration_sec: float | None = None
     language_hint: str | None = None
+    difficulty: str | None = None
 
 
 @app.get("/communication/presets")
@@ -1362,10 +1364,19 @@ async def post_comm_turn(
 ):
     async with httpx.AsyncClient(timeout=60) as client:
         user_id = await _verify_user_token(client, authorization)
-        await _require_onboarded(client, user_id)
         headers = _service_headers()
 
-        settings = await get_app_settings(client, SUPABASE_URL, headers)
+        # Run onboarding check, system controls, and cooldown in parallel (saves 2 sequential round-trips)
+        _, settings, cd_resp = await asyncio.gather(
+            _require_onboarded(client, user_id),
+            get_app_settings(client, SUPABASE_URL, headers),
+            client.post(
+                f"{SUPABASE_URL}/rest/v1/rpc/check_ai_cooldown",
+                headers={**headers, "Content-Type": "application/json"},
+                json={"p_user": user_id, "p_cooldown_seconds": 2},
+            ),
+        )
+
         tutor_mode = settings.get("tutor_mode", "normal")
         if tutor_mode == "paused":
             raise HTTPException(
@@ -1378,15 +1389,10 @@ async def post_comm_turn(
                 detail="High-traffic mode is active. Add your own free Gemini API key in Settings to continue.",
             )
 
-        cd_resp = await client.post(
-            f"{SUPABASE_URL}/rest/v1/rpc/check_ai_cooldown",
-            headers={**headers, "Content-Type": "application/json"},
-            json={"p_user": user_id, "p_cooldown_seconds": 3},
-        )
         if cd_resp.status_code == 200 and cd_resp.json() is False:
             raise HTTPException(
                 status_code=429,
-                detail="Please wait a couple of seconds before your next response.",
+                detail="Please wait a moment before your next response.",
             )
 
         try:
@@ -1399,6 +1405,7 @@ async def post_comm_turn(
                 content=payload.content,
                 duration_sec=payload.duration_sec,
                 language_hint=payload.language_hint,
+                difficulty=payload.difficulty,
                 user_gemini_key=x_user_gemini_key,
             )
         except ValueError as exc:

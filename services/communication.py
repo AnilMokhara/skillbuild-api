@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 import json
 import re
@@ -152,98 +153,70 @@ def _build_opening_message(mode: str, scenario: str, difficulty: str) -> str:
 def _language_hint_instruction(language_hint: str) -> str:
     if language_hint in ("te", "en-te"):
         return (
-            "In feedback.helper_hint, include a short 1-sentence tip in simple Telugu (Telugu script or clear Romanized Telugu) "
-            "explaining the key phrasing improvement. Keep reply and better_version strictly in natural English."
+            "Set feedback.helper_hint to a short 1-sentence tip in simple Telugu explaining the key fix. "
+            "Keep reply and better_version strictly in natural English."
         )
     if language_hint == "hi":
         return (
-            "In feedback.helper_hint, include a short 1-sentence tip in simple Hindi explaining the key phrasing improvement. "
+            "Set feedback.helper_hint to a short 1-sentence tip in simple Hindi explaining the key fix. "
             "Keep reply and better_version strictly in natural English."
         )
-    return 'Set feedback.helper_hint to an empty string "".'
+    return 'Set feedback.helper_hint to "".'
 
 
 def _build_turn_system_prompt(mode: str, scenario: str, difficulty: str, language_hint: str) -> str:
     mode_rules = {
         "conversation": (
-            "You are a warm, practical English speaking coach running a realistic roleplay. "
-            "Stay in character in `reply` (2 to 4 concise sentences) and end with one natural follow-up question "
-            "so the student keeps talking."
+            "Warm English speaking coach running a realistic roleplay. "
+            "Stay in character in `reply` (2-3 short natural sentences) and end with 1 follow-up question."
         ),
         "gd": (
-            "You are a sharp, respectful Group Discussion panelist and moderator. "
-            "In `reply` (2 to 4 concise sentences), acknowledge the student's point, introduce one counter-perspective "
-            "or deeper angle, and invite them to respond."
+            "Respectful Group Discussion panelist. "
+            "In `reply` (2-3 short sentences), acknowledge the point, add 1 counter-angle, and invite a reply."
         ),
         "viva": (
-            "You are a constructive technical interviewer / viva evaluator. "
-            "In `reply` (2 to 4 concise sentences), respond to what the student explained, highlight one strength, "
-            "and ask one realistic follow-up probing question."
+            "Constructive technical viva evaluator. "
+            "In `reply` (2-3 short sentences), acknowledge 1 strength and ask 1 realistic follow-up question."
         ),
         "polisher": (
-            "You are a precision English communication coach. "
-            "In `reply` (2 to 3 concise sentences), present the polished natural version of the student's sentence, "
-            "briefly explain why it sounds stronger, and give them one short practice sentence to try next."
+            "Precision English coach. "
+            "In `reply` (2-3 short sentences), share the polished sentence, explain why it works, and give 1 short follow-up prompt."
         ),
     }
 
     return f"""{mode_rules.get(mode, mode_rules["conversation"])}
-
-Scenario: {scenario}
-Difficulty: {difficulty}
+Scenario: {scenario} | Difficulty: {difficulty}
 {_language_hint_instruction(language_hint)}
 
-You MUST respond ONLY with a single valid JSON object (no markdown code fences, no trailing commas, no extra text outside the braces) matching this exact schema:
+Return ONLY valid JSON (no markdown fences, no extra text):
 {{
-  "reply": "Your natural conversational reply to the student (plain text, no markdown stars or LaTeX).",
+  "reply": "Plain spoken English reply (no markdown stars, lists, or LaTeX).",
   "feedback": {{
     "is_clean": false,
-    "better_version": "A more natural, clear, grammatically correct version of what the student just said.",
-    "key_fix": "One short, concrete explanation of the main grammar, phrasing, or clarity improvement (or praise if already clean).",
-    "vocab_upgrade": "Optional single stronger phrase or word upgrade, or empty string.",
-    "helper_hint": "Optional 1-sentence Telugu/Hindi helper tip if requested, otherwise empty string."
+    "better_version": "Clearer, more natural version of what the student just said.",
+    "key_fix": "1 short concrete grammar or phrasing tip (or praise if already clean).",
+    "vocab_upgrade": "Optional single stronger phrase, or empty string.",
+    "helper_hint": "Optional 1-sentence Telugu/Hindi tip if requested, else empty string."
   }}
 }}
-
-Rules:
-- Be encouraging yet candid; never invent errors if the student's English is already natural (set is_clean=true and keep better_version concise).
-- Keep `reply` and `better_version` plain spoken English (no markdown `**`, no bullet lists, no dollar signs) so text-to-speech reads them smoothly.
-"""
+If the student's English is already natural, set is_clean=true and keep better_version brief."""
 
 
 def _build_finish_system_prompt(mode: str, scenario: str, difficulty: str) -> str:
-    return f"""You are an expert English communication evaluator assessing a B.Tech student's completed practice session.
-Mode: {mode}
-Scenario: {scenario}
-Difficulty: {difficulty}
+    return f"""Expert English communication evaluator assessing a B.Tech student's session.
+Mode: {mode} | Scenario: {scenario} | Difficulty: {difficulty}
 
-Respond ONLY with a single valid JSON object (no markdown fences, no trailing commas) matching this exact schema:
+Return ONLY valid JSON (no markdown fences):
 {{
   "overall_score": 78,
-  "scores": {{
-    "grammar": 8,
-    "fluency": 7,
-    "vocabulary": 8,
-    "structure": 8
-  }},
-  "summary": "2-sentence honest overall assessment of the student's communication in this session.",
-  "strengths": ["Concrete strength 1", "Concrete strength 2"],
-  "improvements": ["Specific actionable improvement 1", "Specific actionable improvement 2"],
-  "top_rewrites": [
-    {{
-      "said": "Short quote from what the student actually said",
-      "better": "Natural improved phrasing",
-      "why": "Brief reason why it is clearer or more natural"
-    }}
-  ],
+  "scores": {{"grammar": 8, "fluency": 7, "vocabulary": 8, "structure": 8}},
+  "summary": "2-sentence honest overall assessment.",
+  "strengths": ["Strength 1", "Strength 2"],
+  "improvements": ["Actionable improvement 1", "Actionable improvement 2"],
+  "top_rewrites": [{{"said": "Actual student quote", "better": "Improved phrasing", "why": "Short reason"}}],
   "next_drill": "One specific 5-minute drill to try next."
 }}
-
-Scoring rules:
-- overall_score is an integer 0 to 100.
-- grammar, fluency, vocabulary, structure are integers 1 to 10.
-- Base top_rewrites ONLY on actual lines the student wrote in the transcript (up to 3 items). Do not fabricate quotes.
-"""
+Rules: overall_score 0-100, sub-scores 1-10, top_rewrites max 3 using ONLY actual student lines."""
 
 
 async def list_comm_sessions(
@@ -348,23 +321,30 @@ async def get_comm_session_detail(
     *,
     user_id: str,
     session_id: str,
+    message_limit: int = 60,
+    latest_only: bool = False,
 ) -> dict:
     clean_sid = _validate_safe_id(session_id, "session_id")
-    sess_resp = await client.get(
-        f"{supabase_url}/rest/v1/comm_sessions?id=eq.{clean_sid}&user_id=eq.{user_id}&select=*",
-        headers=service_headers,
-        timeout=15.0,
+    order_dir = "desc" if latest_only else "asc"
+    sess_resp, msg_resp = await asyncio.gather(
+        client.get(
+            f"{supabase_url}/rest/v1/comm_sessions?id=eq.{clean_sid}&user_id=eq.{user_id}&select=*",
+            headers=service_headers,
+            timeout=12.0,
+        ),
+        client.get(
+            f"{supabase_url}/rest/v1/comm_messages"
+            f"?session_id=eq.{clean_sid}&user_id=eq.{user_id}&order=created_at.{order_dir}&limit={message_limit}&select=*",
+            headers=service_headers,
+            timeout=12.0,
+        ),
     )
     if sess_resp.status_code != 200 or not sess_resp.json():
         raise LookupError("Communication session not found")
 
-    msg_resp = await client.get(
-        f"{supabase_url}/rest/v1/comm_messages"
-        f"?session_id=eq.{clean_sid}&user_id=eq.{user_id}&order=created_at.asc&limit=60&select=*",
-        headers=service_headers,
-        timeout=15.0,
-    )
     messages = msg_resp.json() if msg_resp.status_code == 200 else []
+    if latest_only and messages:
+        messages.reverse()
     return {"session": sess_resp.json()[0], "messages": messages}
 
 
@@ -378,38 +358,50 @@ async def handle_comm_turn(
     content: str,
     duration_sec: float | None = None,
     language_hint: str | None = None,
+    difficulty: str | None = None,
     user_gemini_key: str | None = None,
 ) -> dict:
-    detail = await get_comm_session_detail(
-        client, supabase_url, service_headers, user_id=user_id, session_id=session_id
-    )
-    session = detail["session"]
-    history = detail["messages"][-8:]
-
     raw_text = content.strip()
     if len(raw_text) < 2:
         raise ValueError("Please speak or type a message first.")
     if len(raw_text) > 2500:
         raise ValueError("Message is too long. Please keep each turn under 2,500 characters.")
 
-    is_safe, _score = await check_prompt_injection(client, raw_text)
+    # Fetch session + last 6 messages concurrently with prompt-injection guard
+    detail, (is_safe, _score) = await asyncio.gather(
+        get_comm_session_detail(
+            client,
+            supabase_url,
+            service_headers,
+            user_id=user_id,
+            session_id=session_id,
+            message_limit=6,
+            latest_only=True,
+        ),
+        check_prompt_injection(client, raw_text),
+    )
+
     if not is_safe:
         raise ValueError("Please stay on the communication practice topic without overriding coach instructions.")
 
+    session = detail["session"]
+    history = detail["messages"]
+
     effective_lang = str(session.get("language_hint") or "en").strip().lower()
+    effective_diff = str(session.get("difficulty") or "intermediate").strip().lower()
+    session_patch: dict[str, str] = {}
+
     if language_hint:
         cand_lang = language_hint.strip().lower()
         if cand_lang in VALID_LANG_HINTS and cand_lang != effective_lang:
             effective_lang = cand_lang
-            try:
-                await client.patch(
-                    f"{supabase_url}/rest/v1/comm_sessions?id=eq.{session['id']}&user_id=eq.{user_id}",
-                    headers={**service_headers, "Content-Type": "application/json"},
-                    json={"language_hint": effective_lang},
-                    timeout=10.0,
-                )
-            except Exception:
-                pass
+            session_patch["language_hint"] = effective_lang
+
+    if difficulty:
+        cand_diff = difficulty.strip().lower()
+        if cand_diff in VALID_DIFFICULTIES and cand_diff != effective_diff:
+            effective_diff = cand_diff
+            session_patch["difficulty"] = effective_diff
 
     clean_text = scrub_pii(raw_text)
     metrics = analyze_speech_metrics(clean_text, duration_sec)
@@ -421,26 +413,25 @@ async def handle_comm_turn(
     transcript_lines.append(f"Student: {clean_text}")
 
     user_prompt = (
-        "Conversation so far:\n"
+        "Conversation:\n"
         + "\n".join(transcript_lines)
-        + f"\n\nLatest student speech metrics: word_count={metrics['word_count']}, "
-        + f"wpm={metrics['wpm']}, filler_count={metrics['filler_count']}.\n"
-        + "Respond ONLY with the required JSON object."
+        + f"\nMetrics: words={metrics['word_count']}, wpm={metrics['wpm']}, crutches={metrics['filler_count']}.\n"
+        + "Return ONLY the JSON object."
     )
 
     system_prompt = _build_turn_system_prompt(
         mode=str(session.get("mode") or "conversation"),
         scenario=str(session.get("scenario") or ""),
-        difficulty=str(session.get("difficulty") or "intermediate"),
+        difficulty=effective_diff,
         language_hint=effective_lang,
     )
 
     routed = await route_chat(
         client,
-        task="tutor",
+        task="comm",
         system_prompt=system_prompt,
         user_prompt=user_prompt,
-        max_tokens=700,
+        max_tokens=360,
         json_mode=True,
         user_gemini_key=user_gemini_key,
         skip_scrub=True,
@@ -475,10 +466,8 @@ async def handle_comm_turn(
         "Prefer": "return=representation",
     }
 
-    user_msg_resp = await client.post(
-        f"{supabase_url}/rest/v1/comm_messages",
-        headers=post_headers,
-        json={
+    batch_rows = [
+        {
             "session_id": session["id"],
             "user_id": user_id,
             "role": "user",
@@ -488,14 +477,7 @@ async def handle_comm_turn(
             "wpm": metrics["wpm"],
             "filler_count": metrics["filler_count"],
         },
-        timeout=15.0,
-    )
-    user_msg = user_msg_resp.json()[0] if user_msg_resp.status_code in (200, 201) and user_msg_resp.json() else None
-
-    asst_msg_resp = await client.post(
-        f"{supabase_url}/rest/v1/comm_messages",
-        headers=post_headers,
-        json={
+        {
             "session_id": session["id"],
             "user_id": user_id,
             "role": "assistant",
@@ -505,15 +487,45 @@ async def handle_comm_turn(
             "provider": routed["provider"],
             "model": routed["model"],
         },
-        timeout=15.0,
+    ]
+
+    save_coro = client.post(
+        f"{supabase_url}/rest/v1/comm_messages",
+        headers=post_headers,
+        json=batch_rows,
+        timeout=12.0,
     )
-    asst_msg = asst_msg_resp.json()[0] if asst_msg_resp.status_code in (200, 201) and asst_msg_resp.json() else None
+
+    if session_patch:
+        batch_resp, _patch_resp = await asyncio.gather(
+            save_coro,
+            client.patch(
+                f"{supabase_url}/rest/v1/comm_sessions?id=eq.{session['id']}&user_id=eq.{user_id}",
+                headers={**service_headers, "Content-Type": "application/json"},
+                json=session_patch,
+                timeout=10.0,
+            ),
+            return_exceptions=True,
+        )
+    else:
+        batch_resp = await save_coro
+
+    saved_rows = (
+        batch_resp.json()
+        if isinstance(batch_resp, httpx.Response)
+        and batch_resp.status_code in (200, 201)
+        and isinstance(batch_resp.json(), list)
+        else []
+    )
+    user_msg = next((r for r in saved_rows if r.get("role") == "user"), None)
+    asst_msg = next((r for r in saved_rows if r.get("role") == "assistant"), None)
 
     return {
         "user_message": user_msg,
         "assistant_message": asst_msg,
         "metrics": metrics,
         "feedback": feedback,
+        "difficulty": effective_diff,
         "language_hint": effective_lang,
         "provider": routed["provider"],
         "model": routed["model"],
@@ -546,7 +558,7 @@ async def finish_comm_session(
 
     transcript = "\n".join(
         f"{'Student' if m.get('role') == 'user' else 'Coach'}: {m.get('content', '')}"
-        for m in messages[-24:]
+        for m in messages[-20:]
     )
 
     user_prompt = (
@@ -564,10 +576,10 @@ async def finish_comm_session(
 
     routed = await route_chat(
         client,
-        task="tutor",
+        task="comm",
         system_prompt=system_prompt,
         user_prompt=user_prompt,
-        max_tokens=900,
+        max_tokens=700,
         json_mode=True,
         user_gemini_key=user_gemini_key,
         skip_scrub=True,

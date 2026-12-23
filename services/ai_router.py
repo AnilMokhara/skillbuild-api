@@ -1,10 +1,11 @@
 import os
+import re
 import time
 from typing import Literal
 import httpx
 from services.pii_scrubber import scrub_pii
 
-TaskType = Literal["tutor", "coding", "math", "bulk"]
+TaskType = Literal["tutor", "coding", "math", "bulk", "comm"]
 
 ROUTES: dict[TaskType, list[tuple[str, str]]] = {
     "tutor": [
@@ -29,6 +30,14 @@ ROUTES: dict[TaskType, list[tuple[str, str]]] = {
         ("gemini", "gemini-3.5-flash-lite"),
         ("gemini", "gemini-3.6-flash"),
         ("groq", "openai/gpt-oss-120b"),
+    ],
+    "comm": [
+        ("gemini", "gemini-3.8-flash"),
+        ("groq", "qwen/qwen3.8-27b"),
+        ("gemini", "gemini-3.5-flash-lite"),
+        ("gemini", "gemini-3.6-flash"),
+        ("groq", "openai/gpt-oss-120b"),
+        ("openrouter", "openrouter/free"),
     ],
 }
 
@@ -75,8 +84,19 @@ async def _record_provider_metric(
         pass
 
 
+_INJECTION_HINT_RE = re.compile(
+    r"(ignore\s+(all\s+)?(previous|prior|above)|disregard\s+(all\s+)?instructions|system\s+prompt|"
+    r"developer\s+message|jailbreak|reveal\s+(your|the)\s+prompt|override\s+instructions|"
+    r"forget\s+(everything|all|your\s+rules)|act\s+as\s+a\s+different|pretend\s+you\s+are\s+not|"
+    r"<\s*/?system\s*>|```)",
+    re.IGNORECASE,
+)
+
+
 async def check_prompt_injection(client: httpx.AsyncClient, text: str) -> tuple[bool, float]:
-    """Returns (is_safe, risk_score) using Groq llama-prompt-guard-2-22m. Fails open on error."""
+    """Returns (is_safe, risk_score). Fast-paths clean conversational text; runs Groq Prompt Guard on suspicious inputs."""
+    if not _INJECTION_HINT_RE.search(text or ""):
+        return True, 0.0
     groq_key = os.getenv("GROQ_API_KEY", "").strip()
     if not groq_key:
         return True, 0.0
@@ -92,7 +112,7 @@ async def check_prompt_injection(client: httpx.AsyncClient, text: str) -> tuple[
                 "messages": [{"role": "user", "content": text[:1500]}],
                 "max_tokens": 16,
             },
-            timeout=8.0,
+            timeout=3.0,
         )
         if resp.status_code != 200:
             return True, 0.0
@@ -111,6 +131,7 @@ async def _call_gemini(
     user_prompt: str,
     max_tokens: int,
     json_mode: bool,
+    timeout_sec: float = 35.0,
 ) -> str:
     gen_config: dict[str, object] = {"maxOutputTokens": max_tokens}
     if json_mode:
@@ -124,7 +145,7 @@ async def _call_gemini(
             "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
             "generationConfig": gen_config,
         },
-        timeout=35.0,
+        timeout=timeout_sec,
     )
     resp.raise_for_status()
     candidates = resp.json().get("candidates", [])
@@ -147,6 +168,7 @@ async def _call_openai_compat(
     max_tokens: int,
     extra_headers: dict[str, str] | None = None,
     extra_body: dict[str, object] | None = None,
+    timeout_sec: float = 25.0,
 ) -> str:
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -166,7 +188,7 @@ async def _call_openai_compat(
         f"{base_url.rstrip('/')}/chat/completions",
         headers=headers,
         json=payload,
-        timeout=25.0,
+        timeout=timeout_sec,
     )
     resp.raise_for_status()
     text = resp.json()["choices"][0]["message"].get("content", "").strip()
@@ -213,9 +235,11 @@ async def route_chat(
         started = time.perf_counter()
 
         try:
+            comm_timeout = 12.0 if task == "comm" else None
             if provider in ("gemini", "gemini_byok"):
                 answer = await _call_gemini(
-                    client, key, model, system_prompt, clean_prompt, max_tokens, json_mode
+                    client, key, model, system_prompt, clean_prompt, max_tokens, json_mode,
+                    timeout_sec=(comm_timeout or 35.0),
                 )
             elif provider == "groq":
                 groq_extra = {"response_format": {"type": "json_object"}} if json_mode else None
@@ -228,6 +252,7 @@ async def route_chat(
                     clean_prompt[:6000],
                     max_tokens,
                     extra_body=groq_extra,
+                    timeout_sec=(comm_timeout or 25.0),
                 )
             elif provider == "openrouter":
                 answer = await _call_openai_compat(
@@ -243,6 +268,7 @@ async def route_chat(
                         "X-Title": "skillbuild",
                     },
                     extra_body={"provider": {"data_collection": "deny"}},
+                    timeout_sec=(comm_timeout or 25.0),
                 )
             else:
                 continue
