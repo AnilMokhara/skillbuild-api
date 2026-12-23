@@ -10,13 +10,14 @@ VALID_MODES = ("conversation", "gd", "viva", "polisher")
 VALID_DIFFICULTIES = ("beginner", "intermediate", "advanced")
 VALID_LANG_HINTS = ("en", "te", "hi", "en-te")
 
+# Focused on true spoken verbal crutches (avoids false positives on verbs/comparisons like "I like Python")
 FILLER_PATTERNS = [
     ("um", re.compile(r"\bum+\b", re.IGNORECASE)),
     ("uh", re.compile(r"\buh+\b", re.IGNORECASE)),
-    ("like", re.compile(r"\blike\b", re.IGNORECASE)),
-    ("actually", re.compile(r"\bactually\b", re.IGNORECASE)),
     ("basically", re.compile(r"\bbasically\b", re.IGNORECASE)),
+    ("actually", re.compile(r"\bactually\b", re.IGNORECASE)),
     ("you know", re.compile(r"\byou\s+know\b", re.IGNORECASE)),
+    ("i mean", re.compile(r"\bi\s+mean\b", re.IGNORECASE)),
     ("kind of", re.compile(r"\bkind\s+of\b", re.IGNORECASE)),
     ("sort of", re.compile(r"\bsort\s+of\b", re.IGNORECASE)),
     ("literally", re.compile(r"\bliterally\b", re.IGNORECASE)),
@@ -78,7 +79,7 @@ def _validate_safe_id(value: str, field_name: str) -> str:
 
 
 def analyze_speech_metrics(text: str, duration_sec: float | None = None) -> dict:
-    """Deterministic speech metrics: word count, WPM, and filler-word breakdown."""
+    """Deterministic speech metrics: word count, WPM, and verbal-crutch breakdown."""
     words = re.findall(r"[A-Za-z0-9']+", text)
     word_count = len(words)
 
@@ -192,7 +193,7 @@ Scenario: {scenario}
 Difficulty: {difficulty}
 {_language_hint_instruction(language_hint)}
 
-You MUST respond ONLY with a single valid JSON object (no markdown code fences, no extra prose) matching this exact schema:
+You MUST respond ONLY with a single valid JSON object (no markdown code fences, no trailing commas, no extra text outside the braces) matching this exact schema:
 {{
   "reply": "Your natural conversational reply to the student (plain text, no markdown stars or LaTeX).",
   "feedback": {{
@@ -206,7 +207,7 @@ You MUST respond ONLY with a single valid JSON object (no markdown code fences, 
 
 Rules:
 - Be encouraging yet candid; never invent errors if the student's English is already natural (set is_clean=true and keep better_version concise).
-- Keep `reply` plain spoken English (no markdown `**`, no bullet lists, no dollar signs) so text-to-speech reads it smoothly.
+- Keep `reply` and `better_version` plain spoken English (no markdown `**`, no bullet lists, no dollar signs) so text-to-speech reads them smoothly.
 """
 
 
@@ -216,7 +217,7 @@ Mode: {mode}
 Scenario: {scenario}
 Difficulty: {difficulty}
 
-Respond ONLY with a single valid JSON object (no markdown fences) matching this exact schema:
+Respond ONLY with a single valid JSON object (no markdown fences, no trailing commas) matching this exact schema:
 {{
   "overall_score": 78,
   "scores": {{
@@ -376,6 +377,7 @@ async def handle_comm_turn(
     session_id: str,
     content: str,
     duration_sec: float | None = None,
+    language_hint: str | None = None,
     user_gemini_key: str | None = None,
 ) -> dict:
     detail = await get_comm_session_detail(
@@ -393,6 +395,21 @@ async def handle_comm_turn(
     is_safe, _score = await check_prompt_injection(client, raw_text)
     if not is_safe:
         raise ValueError("Please stay on the communication practice topic without overriding coach instructions.")
+
+    effective_lang = str(session.get("language_hint") or "en").strip().lower()
+    if language_hint:
+        cand_lang = language_hint.strip().lower()
+        if cand_lang in VALID_LANG_HINTS and cand_lang != effective_lang:
+            effective_lang = cand_lang
+            try:
+                await client.patch(
+                    f"{supabase_url}/rest/v1/comm_sessions?id=eq.{session['id']}&user_id=eq.{user_id}",
+                    headers={**service_headers, "Content-Type": "application/json"},
+                    json={"language_hint": effective_lang},
+                    timeout=10.0,
+                )
+            except Exception:
+                pass
 
     clean_text = scrub_pii(raw_text)
     metrics = analyze_speech_metrics(clean_text, duration_sec)
@@ -415,7 +432,7 @@ async def handle_comm_turn(
         mode=str(session.get("mode") or "conversation"),
         scenario=str(session.get("scenario") or ""),
         difficulty=str(session.get("difficulty") or "intermediate"),
-        language_hint=str(session.get("language_hint") or "en"),
+        language_hint=effective_lang,
     )
 
     routed = await route_chat(
@@ -497,6 +514,7 @@ async def handle_comm_turn(
         "assistant_message": asst_msg,
         "metrics": metrics,
         "feedback": feedback,
+        "language_hint": effective_lang,
         "provider": routed["provider"],
         "model": routed["model"],
     }
@@ -595,7 +613,7 @@ async def finish_comm_session(
         "strengths": [str(x).strip() for x in (parsed.get("strengths") or []) if str(x).strip()][:4],
         "improvements": [str(x).strip() for x in (parsed.get("improvements") or []) if str(x).strip()][:4],
         "top_rewrites": top_rewrites,
-        "next_drill": str(parsed.get("next_drill") or "Try a 2-minute spoken summary without filler words.").strip(),
+        "next_drill": str(parsed.get("next_drill") or "Try a 2-minute spoken summary without verbal crutches.").strip(),
         "stats": {
             "turns": len(user_turns),
             "total_words": total_words,

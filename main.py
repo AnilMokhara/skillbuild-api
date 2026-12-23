@@ -1283,6 +1283,7 @@ class CommSessionCreateRequest(BaseModel):
 class CommTurnRequest(BaseModel):
     content: str
     duration_sec: float | None = None
+    language_hint: str | None = None
 
 
 @app.get("/communication/presets")
@@ -1397,6 +1398,7 @@ async def post_comm_turn(
                 session_id=session_id,
                 content=payload.content,
                 duration_sec=payload.duration_sec,
+                language_hint=payload.language_hint,
                 user_gemini_key=x_user_gemini_key,
             )
         except ValueError as exc:
