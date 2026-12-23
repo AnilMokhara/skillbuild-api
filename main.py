@@ -14,6 +14,15 @@ from services.admin_ops import delete_qa_cache_entry, delete_tutor_report, list_
 from services.tutor import handle_tutor_message
 from services.system_ops import get_admin_overview_stats, get_app_settings, update_app_settings
 from services.ai_manager import list_ai_review_logs, rollback_ai_review, run_ai_manager_review
+from services.communication import (
+    COMMUNICATION_PRESETS,
+    create_comm_session,
+    delete_comm_session,
+    finish_comm_session,
+    get_comm_session_detail,
+    handle_comm_turn,
+    list_comm_sessions,
+)
 
 
 def _load_env_file() -> None:
@@ -534,6 +543,8 @@ async def delete_my_account(authorization: str | None = Header(default=None)):
             "student_doc_chunks",
             "student_documents",
             "tutor_reports",
+            "comm_messages",
+            "comm_sessions",
             "tutor_messages",
             "ai_usage",
             "user_progress",
@@ -1256,5 +1267,206 @@ async def admin_rollback_ai_manager(
             raise HTTPException(status_code=400, detail=str(exc))
         except LookupError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+# --- Communication Skills Coach Endpoints ---
+
+class CommSessionCreateRequest(BaseModel):
+    mode: Literal["conversation", "gd", "viva", "polisher"] = "conversation"
+    scenario: str
+    difficulty: Literal["beginner", "intermediate", "advanced"] = "intermediate"
+    language_hint: str = "en"
+
+
+class CommTurnRequest(BaseModel):
+    content: str
+    duration_sec: float | None = None
+
+
+@app.get("/communication/presets")
+async def get_communication_presets():
+    return {"presets": COMMUNICATION_PRESETS}
+
+
+@app.get("/communication/sessions")
+async def get_my_comm_sessions(
+    limit: int = 20,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            sessions = await list_comm_sessions(
+                client, SUPABASE_URL, _service_headers(), user_id=user_id, limit=limit
+            )
+            return {"sessions": sessions}
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/communication/sessions")
+async def start_comm_session(
+    payload: CommSessionCreateRequest,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await create_comm_session(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                user_id=user_id,
+                mode=payload.mode,
+                scenario=payload.scenario,
+                difficulty=payload.difficulty,
+                language_hint=payload.language_hint,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/communication/sessions/{session_id}")
+async def get_single_comm_session(
+    session_id: str,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await get_comm_session_detail(
+                client, SUPABASE_URL, _service_headers(), user_id=user_id, session_id=session_id
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/communication/sessions/{session_id}/turn")
+async def post_comm_turn(
+    session_id: str,
+    payload: CommTurnRequest,
+    authorization: str | None = Header(default=None),
+    x_user_gemini_key: str | None = Header(default=None, alias="X-User-Gemini-Key"),
+):
+    async with httpx.AsyncClient(timeout=60) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        headers = _service_headers()
+
+        settings = await get_app_settings(client, SUPABASE_URL, headers)
+        tutor_mode = settings.get("tutor_mode", "normal")
+        if tutor_mode == "paused":
+            raise HTTPException(
+                status_code=503,
+                detail="AI Coach is temporarily paused by the administrator.",
+            )
+        if tutor_mode == "byok_only" and not (x_user_gemini_key and x_user_gemini_key.strip()):
+            raise HTTPException(
+                status_code=503,
+                detail="High-traffic mode is active. Add your own free Gemini API key in Settings to continue.",
+            )
+
+        cd_resp = await client.post(
+            f"{SUPABASE_URL}/rest/v1/rpc/check_ai_cooldown",
+            headers={**headers, "Content-Type": "application/json"},
+            json={"p_user": user_id, "p_cooldown_seconds": 3},
+        )
+        if cd_resp.status_code == 200 and cd_resp.json() is False:
+            raise HTTPException(
+                status_code=429,
+                detail="Please wait a couple of seconds before your next response.",
+            )
+
+        try:
+            return await handle_comm_turn(
+                client,
+                SUPABASE_URL,
+                headers,
+                user_id=user_id,
+                session_id=session_id,
+                content=payload.content,
+                duration_sec=payload.duration_sec,
+                user_gemini_key=x_user_gemini_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except RuntimeError:
+            raise HTTPException(
+                status_code=503,
+                detail="All free AI providers are temporarily busy. Please try again in a minute, or add your own free Gemini key in Settings.",
+            )
+
+
+@app.post("/communication/sessions/{session_id}/finish")
+async def post_finish_comm_session(
+    session_id: str,
+    authorization: str | None = Header(default=None),
+    x_user_gemini_key: str | None = Header(default=None, alias="X-User-Gemini-Key"),
+):
+    async with httpx.AsyncClient(timeout=60) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        headers = _service_headers()
+
+        settings = await get_app_settings(client, SUPABASE_URL, headers)
+        tutor_mode = settings.get("tutor_mode", "normal")
+        if tutor_mode == "paused":
+            raise HTTPException(
+                status_code=503,
+                detail="AI Coach is temporarily paused by the administrator.",
+            )
+        if tutor_mode == "byok_only" and not (x_user_gemini_key and x_user_gemini_key.strip()):
+            raise HTTPException(
+                status_code=503,
+                detail="High-traffic mode is active. Add your own free Gemini API key in Settings to generate a scorecard.",
+            )
+
+        try:
+            return await finish_comm_session(
+                client,
+                SUPABASE_URL,
+                headers,
+                user_id=user_id,
+                session_id=session_id,
+                user_gemini_key=x_user_gemini_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except RuntimeError:
+            raise HTTPException(
+                status_code=503,
+                detail="All free AI providers are temporarily busy. Please try again in a minute.",
+            )
+
+
+@app.delete("/communication/sessions/{session_id}")
+async def remove_comm_session(
+    session_id: str,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=15) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await delete_comm_session(
+                client, SUPABASE_URL, _service_headers(), user_id=user_id, session_id=session_id
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc))
