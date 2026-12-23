@@ -273,10 +273,16 @@ async def get_admin_overview_stats(
         service_headers,
         f"exam_answer_attempts?created_at=gte.{since_7d_iso}&select=id",
     )
+    comm_sessions_7d = await _count_rows(
+        client,
+        supabase_url,
+        service_headers,
+        f"comm_sessions?created_at=gte.{since_7d_iso}&select=id",
+    )
 
     # Active users in last 7 days (computed in memory; IDs are never returned)
     active_ids: set[str] = set()
-    for table in ("tutor_messages", "mock_test_attempts", "exam_answer_attempts"):
+    for table in ("tutor_messages", "mock_test_attempts", "exam_answer_attempts", "comm_sessions", "comm_messages"):
         try:
             r = await client.get(
                 f"{supabase_url}/rest/v1/{table}?created_at=gte.{since_7d_iso}&select=user_id&limit=2000",
@@ -376,6 +382,7 @@ async def get_admin_overview_stats(
             "tutor_questions": tutor_q_7d,
             "mock_tests": mock_tests_7d,
             "graded_exams": graded_exams_7d,
+            "comm_sessions": comm_sessions_7d,
         },
         "rag": rag_stats,
         "reports": {

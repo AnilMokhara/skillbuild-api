@@ -218,6 +218,7 @@ async def route_chat(
                     client, key, model, system_prompt, clean_prompt, max_tokens, json_mode
                 )
             elif provider == "groq":
+                groq_extra = {"response_format": {"type": "json_object"}} if json_mode else None
                 answer = await _call_openai_compat(
                     client,
                     "https://api.groq.com/openai/v1",
@@ -226,6 +227,7 @@ async def route_chat(
                     system_prompt,
                     clean_prompt[:6000],
                     max_tokens,
+                    extra_body=groq_extra,
                 )
             elif provider == "openrouter":
                 answer = await _call_openai_compat(
