@@ -1,5 +1,5 @@
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import re
 import httpx
@@ -451,6 +451,8 @@ async def quick_start_comm_turn(
             "fillers_found": metrics["fillers_found"],
         }
 
+    now_user = datetime.now(timezone.utc)
+    now_asst = now_user + timedelta(milliseconds=10)
     batch_rows = [
         {
             "session_id": session["id"],
@@ -461,16 +463,22 @@ async def quick_start_comm_turn(
             "word_count": metrics["word_count"],
             "wpm": metrics["wpm"],
             "filler_count": metrics["filler_count"],
+            "provider": None,
+            "model": None,
+            "created_at": now_user.isoformat(),
         },
         {
             "session_id": session["id"],
             "user_id": user_id,
             "role": "assistant",
             "content": reply_text,
+            "correction_json": None,
             "word_count": len(re.findall(r"[A-Za-z0-9']+", reply_text)),
+            "wpm": None,
             "filler_count": 0,
             "provider": routed["provider"],
             "model": routed["model"],
+            "created_at": now_asst.isoformat(),
         },
     ]
 
@@ -618,6 +626,8 @@ async def handle_comm_turn(
         "Prefer": "return=representation",
     }
 
+    now_user = datetime.now(timezone.utc)
+    now_asst = now_user + timedelta(milliseconds=10)
     batch_rows = [
         {
             "session_id": session["id"],
@@ -628,16 +638,22 @@ async def handle_comm_turn(
             "word_count": metrics["word_count"],
             "wpm": metrics["wpm"],
             "filler_count": metrics["filler_count"],
+            "provider": None,
+            "model": None,
+            "created_at": now_user.isoformat(),
         },
         {
             "session_id": session["id"],
             "user_id": user_id,
             "role": "assistant",
             "content": reply_text,
+            "correction_json": None,
             "word_count": len(re.findall(r"[A-Za-z0-9']+", reply_text)),
+            "wpm": None,
             "filler_count": 0,
             "provider": routed["provider"],
             "model": routed["model"],
+            "created_at": now_asst.isoformat(),
         },
     ]
 
