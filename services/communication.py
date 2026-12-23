@@ -11,7 +11,13 @@ VALID_MODES = ("conversation", "gd", "viva", "polisher")
 VALID_DIFFICULTIES = ("beginner", "intermediate", "advanced")
 VALID_LANG_HINTS = ("en", "te", "hi", "en-te")
 
-# Focused on true spoken verbal crutches (avoids false positives on verbs/comparisons like "I like Python")
+MODE_LABELS = {
+    "conversation": "AI Conversation Practice",
+    "gd": "Group Discussion",
+    "viva": "Viva & Pitch",
+    "polisher": "Grammar & Sentence Polisher",
+}
+
 FILLER_PATTERNS = [
     ("um", re.compile(r"\bum+\b", re.IGNORECASE)),
     ("uh", re.compile(r"\buh+\b", re.IGNORECASE)),
@@ -28,46 +34,26 @@ COMMUNICATION_PRESETS = [
     {
         "mode": "conversation",
         "title": "AI Conversation Practice",
-        "subtitle": "Natural back-and-forth speaking with gentle real-time phrasing tips.",
-        "scenarios": [
-            "Introducing yourself on the first day of a tech internship",
-            "Discussing a project deadline with a professor",
-            "Collaborating with teammates during a 24-hour hackathon",
-            "Networking with a senior software engineer at a tech meetup",
-        ],
+        "subtitle": "Natural back-and-forth speaking with real-time phrasing tips.",
+        "scenarios": [],
     },
     {
         "mode": "gd",
-        "title": "Group Discussion (GD)",
-        "subtitle": "State your view, defend it with examples, and respond to counterarguments.",
-        "scenarios": [
-            "Will AI tools replace entry-level software engineers?",
-            "Remote work vs. office work for fresh graduates",
-            "Open-source AI models vs. closed commercial models",
-            "Should practical projects carry more weight than semester exams?",
-        ],
+        "title": "Group Discussion",
+        "subtitle": "State your view, defend it with examples, and respond to counterpoints.",
+        "scenarios": [],
     },
     {
         "mode": "viva",
-        "title": "Viva, Pitch & Self-Intro",
-        "subtitle": "Practice structured speaking for placements, seminars, and project demos.",
-        "scenarios": [
-            "Tell me about yourself (90-second placement self-introduction)",
-            "Walk me through your best technical project and your exact role",
-            "Explain Machine Learning vs. Deep Learning in simple terms",
-            "Defend your architecture choices during a lab viva",
-        ],
+        "title": "Viva & Pitch",
+        "subtitle": "Practice structured explanations for placements, seminars, and demos.",
+        "scenarios": [],
     },
     {
         "mode": "polisher",
         "title": "Grammar & Sentence Polisher",
         "subtitle": "Turn rough thoughts into clear, natural, professional English.",
-        "scenarios": [
-            "Daily spoken English sentences",
-            "Interview answers and self-introductions",
-            "Professional emails and LinkedIn messages",
-            "Technical explanations for viva and presentations",
-        ],
+        "scenarios": [],
     },
 ]
 
@@ -127,27 +113,30 @@ def _extract_json_obj(raw_text: str) -> dict | None:
 def _build_opening_message(mode: str, scenario: str, difficulty: str) -> str:
     if mode == "gd":
         return (
-            f'Welcome to this Group Discussion on: "{scenario}". '
-            "I will act as a fellow panelist and moderator. "
-            "Start with your opening stance in 3 to 5 sentences, and support it with one concrete example."
+            "Welcome to Group Discussion! Share any topic you want to debate, "
+            "or just say 'give me a topic' and I will open with a statement for you to respond to."
         )
     if mode == "viva":
         return (
-            f'Let us practice: "{scenario}" ({difficulty} level). '
-            "Speak or write your response as if you are in front of an evaluator. "
-            "Aim for a clear opening, 2 key points, and a short wrap-up."
+            "Viva & Pitch practice is ready. Start your self-introduction, explain a project, "
+            "or ask me to quiz you on any CS/AI topic."
         )
     if mode == "polisher":
         return (
-            f'Sentence Polisher is ready for: "{scenario}". '
-            "Say or type any sentence you want to improve. I will give you a cleaner, more natural version "
-            "and explain why it works, then give you a quick follow-up prompt."
+            "Grammar & Sentence Polisher is ready. Speak or type any sentence you want to sound "
+            "clearer and more natural, and I will polish it with a short explanation."
         )
     return (
-        f'Let us start our conversation practice: "{scenario}" ({difficulty} level). '
-        "Go ahead and open the conversation naturally - speak or type your first 2 to 3 sentences, "
-        "and I will respond while giving quick phrasing tips on the side."
+        "Hi! Ready for conversation practice. Talk about anything you like - your day, "
+        "a project, or an interview - or say 'give me a topic' to begin."
     )
+
+
+def _derive_session_title(mode: str, clean_text: str) -> str:
+    compact = re.sub(r"\s+", " ", clean_text).strip()
+    if len(compact) >= 6:
+        return (compact[:77] + "...") if len(compact) > 80 else compact
+    return MODE_LABELS.get(mode, "Communication Practice")
 
 
 def _language_hint_instruction(language_hint: str) -> str:
@@ -167,25 +156,29 @@ def _language_hint_instruction(language_hint: str) -> str:
 def _build_turn_system_prompt(mode: str, scenario: str, difficulty: str, language_hint: str) -> str:
     mode_rules = {
         "conversation": (
-            "Warm English speaking coach running a realistic roleplay. "
-            "Stay in character in `reply` (2-3 short natural sentences) and end with 1 follow-up question."
+            "Warm English speaking coach running a realistic conversation. "
+            "If the student asks for a topic, pick a relevant college/career topic right away. "
+            "Keep `reply` to 2-3 short natural sentences ending with 1 follow-up question."
         ),
         "gd": (
-            "Respectful Group Discussion panelist. "
-            "In `reply` (2-3 short sentences), acknowledge the point, add 1 counter-angle, and invite a reply."
+            "Respectful Group Discussion panelist and moderator. "
+            "If the student asks for a topic, propose a sharp tech/career GD topic and ask for their stance. "
+            "Otherwise, acknowledge their point, introduce 1 counter-angle, and invite a reply (2-3 short sentences)."
         ),
         "viva": (
-            "Constructive technical viva evaluator. "
-            "In `reply` (2-3 short sentences), acknowledge 1 strength and ask 1 realistic follow-up question."
+            "Constructive technical viva and pitch evaluator. "
+            "If the student asks for a question, give 1 clear placement or CS viva question. "
+            "Otherwise, note 1 strength and ask 1 realistic follow-up probing question (2-3 short sentences)."
         ),
         "polisher": (
-            "Precision English coach. "
-            "In `reply` (2-3 short sentences), share the polished sentence, explain why it works, and give 1 short follow-up prompt."
+            "Precision English grammar and phrasing coach. "
+            "In `reply` (2-3 short sentences), present the polished natural sentence, explain why it works, "
+            "and offer 1 quick practice follow-up."
         ),
     }
 
     return f"""{mode_rules.get(mode, mode_rules["conversation"])}
-Scenario: {scenario} | Difficulty: {difficulty}
+Context: {scenario} | Difficulty: {difficulty}
 {_language_hint_instruction(language_hint)}
 
 Return ONLY valid JSON (no markdown fences, no extra text):
@@ -204,7 +197,7 @@ If the student's English is already natural, set is_clean=true and keep better_v
 
 def _build_finish_system_prompt(mode: str, scenario: str, difficulty: str) -> str:
     return f"""Expert English communication evaluator assessing a B.Tech student's session.
-Mode: {mode} | Scenario: {scenario} | Difficulty: {difficulty}
+Mode: {mode} | Topic: {scenario} | Difficulty: {difficulty}
 
 Return ONLY valid JSON (no markdown fences):
 {{
@@ -224,7 +217,7 @@ async def list_comm_sessions(
     supabase_url: str,
     service_headers: dict[str, str],
     user_id: str,
-    limit: int = 20,
+    limit: int = 25,
 ) -> list[dict]:
     safe_limit = max(1, min(limit, 50))
     resp = await client.get(
@@ -262,9 +255,7 @@ async def create_comm_session(
     if clean_lang not in VALID_LANG_HINTS:
         clean_lang = "en"
 
-    clean_scenario = scrub_pii(scenario.strip())[:180]
-    if len(clean_scenario) < 3:
-        raise ValueError("Please choose or enter a practice scenario.")
+    clean_scenario = scrub_pii(scenario.strip())[:180] or MODE_LABELS[clean_mode]
 
     post_headers = {
         **service_headers,
@@ -348,6 +339,168 @@ async def get_comm_session_detail(
     return {"session": sess_resp.json()[0], "messages": messages}
 
 
+async def quick_start_comm_turn(
+    client: httpx.AsyncClient,
+    supabase_url: str,
+    service_headers: dict[str, str],
+    *,
+    user_id: str,
+    mode: str,
+    content: str,
+    duration_sec: float | None = None,
+    difficulty: str = "intermediate",
+    language_hint: str = "en",
+    user_gemini_key: str | None = None,
+) -> dict:
+    """Create a session + run the first AI turn in a single fast request."""
+    clean_mode = mode.strip().lower()
+    if clean_mode not in VALID_MODES:
+        raise ValueError(f"mode must be one of: {', '.join(VALID_MODES)}")
+
+    clean_diff = difficulty.strip().lower()
+    if clean_diff not in VALID_DIFFICULTIES:
+        clean_diff = "intermediate"
+
+    clean_lang = language_hint.strip().lower()
+    if clean_lang not in VALID_LANG_HINTS:
+        clean_lang = "en"
+
+    raw_text = content.strip()
+    if len(raw_text) < 2:
+        raise ValueError("Please speak or type a message first.")
+    if len(raw_text) > 2500:
+        raise ValueError("Message is too long. Please keep each turn under 2,500 characters.")
+
+    is_safe, _score = await check_prompt_injection(client, raw_text)
+    if not is_safe:
+        raise ValueError("Please stay on the communication practice topic without overriding coach instructions.")
+
+    clean_text = scrub_pii(raw_text)
+    scenario_title = _derive_session_title(clean_mode, clean_text)
+    metrics = analyze_speech_metrics(clean_text, duration_sec)
+
+    post_headers = {
+        **service_headers,
+        "Content-Type": "application/json",
+        "Prefer": "return=representation",
+    }
+
+    system_prompt = _build_turn_system_prompt(
+        mode=clean_mode,
+        scenario=scenario_title,
+        difficulty=clean_diff,
+        language_hint=clean_lang,
+    )
+    user_prompt = (
+        f"Student: {clean_text}\n"
+        f"Metrics: words={metrics['word_count']}, wpm={metrics['wpm']}, crutches={metrics['filler_count']}.\n"
+        "Return ONLY the JSON object."
+    )
+
+    # Create the DB session concurrently while calling the AI model
+    sess_resp, routed = await asyncio.gather(
+        client.post(
+            f"{supabase_url}/rest/v1/comm_sessions",
+            headers=post_headers,
+            json={
+                "user_id": user_id,
+                "mode": clean_mode,
+                "scenario": scenario_title,
+                "difficulty": clean_diff,
+                "language_hint": clean_lang,
+                "status": "active",
+            },
+            timeout=12.0,
+        ),
+        route_chat(
+            client,
+            task="comm",
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            max_tokens=360,
+            json_mode=True,
+            user_gemini_key=user_gemini_key,
+            skip_scrub=True,
+        ),
+    )
+
+    if sess_resp.status_code not in (200, 201) or not sess_resp.json():
+        raise RuntimeError(f"Failed to create session: {sess_resp.text[:200]}")
+    session = sess_resp.json()[0]
+
+    parsed = _extract_json_obj(routed["answer"])
+    if parsed and isinstance(parsed.get("reply"), str) and parsed["reply"].strip():
+        reply_text = parsed["reply"].strip()
+        fb_raw = parsed.get("feedback") if isinstance(parsed.get("feedback"), dict) else {}
+        feedback = {
+            "is_clean": bool(fb_raw.get("is_clean", False)),
+            "better_version": str(fb_raw.get("better_version") or "").strip(),
+            "key_fix": str(fb_raw.get("key_fix") or "").strip(),
+            "vocab_upgrade": str(fb_raw.get("vocab_upgrade") or "").strip(),
+            "helper_hint": str(fb_raw.get("helper_hint") or "").strip(),
+            "fillers_found": metrics["fillers_found"],
+        }
+    else:
+        reply_text = routed["answer"].strip()
+        feedback = {
+            "is_clean": True,
+            "better_version": "",
+            "key_fix": "Keep going - focus on clear, complete sentences.",
+            "vocab_upgrade": "",
+            "helper_hint": "",
+            "fillers_found": metrics["fillers_found"],
+        }
+
+    batch_rows = [
+        {
+            "session_id": session["id"],
+            "user_id": user_id,
+            "role": "user",
+            "content": clean_text,
+            "correction_json": feedback,
+            "word_count": metrics["word_count"],
+            "wpm": metrics["wpm"],
+            "filler_count": metrics["filler_count"],
+        },
+        {
+            "session_id": session["id"],
+            "user_id": user_id,
+            "role": "assistant",
+            "content": reply_text,
+            "word_count": len(re.findall(r"[A-Za-z0-9']+", reply_text)),
+            "filler_count": 0,
+            "provider": routed["provider"],
+            "model": routed["model"],
+        },
+    ]
+
+    batch_resp = await client.post(
+        f"{supabase_url}/rest/v1/comm_messages",
+        headers=post_headers,
+        json=batch_rows,
+        timeout=12.0,
+    )
+    saved_rows = (
+        batch_resp.json()
+        if batch_resp.status_code in (200, 201) and isinstance(batch_resp.json(), list)
+        else []
+    )
+    user_msg = next((r for r in saved_rows if r.get("role") == "user"), None)
+    asst_msg = next((r for r in saved_rows if r.get("role") == "assistant"), None)
+
+    return {
+        "session": session,
+        "user_message": user_msg,
+        "assistant_message": asst_msg,
+        "metrics": metrics,
+        "feedback": feedback,
+        "difficulty": clean_diff,
+        "language_hint": clean_lang,
+        "provider": routed["provider"],
+        "model": routed["model"],
+    }
+
+
 async def handle_comm_turn(
     client: httpx.AsyncClient,
     supabase_url: str,
@@ -367,7 +520,6 @@ async def handle_comm_turn(
     if len(raw_text) > 2500:
         raise ValueError("Message is too long. Please keep each turn under 2,500 characters.")
 
-    # Fetch session + last 6 messages concurrently with prompt-injection guard
     detail, (is_safe, _score) = await asyncio.gather(
         get_comm_session_detail(
             client,
@@ -655,6 +807,182 @@ async def finish_comm_session(
     updated_session = patch_resp.json()[0] if patch_resp.status_code in (200, 201) and patch_resp.json() else session
 
     return {"session": updated_session, "scorecard": scorecard}
+
+
+async def get_comm_suggestions(
+    client: httpx.AsyncClient,
+    supabase_url: str,
+    service_headers: dict[str, str],
+    *,
+    user_id: str,
+) -> dict:
+    """Aggregate strengths, mistakes, crutches, and improvements across all modes with zero LLM cost."""
+    sess_resp, msg_resp = await asyncio.gather(
+        client.get(
+            f"{supabase_url}/rest/v1/comm_sessions"
+            f"?user_id=eq.{user_id}&order=created_at.desc&limit=30"
+            f"&select=id,mode,scenario,status,overall_score,feedback_json,created_at",
+            headers=service_headers,
+            timeout=15.0,
+        ),
+        client.get(
+            f"{supabase_url}/rest/v1/comm_messages"
+            f"?user_id=eq.{user_id}&role=eq.user&order=created_at.desc&limit=45"
+            f"&select=session_id,content,correction_json,word_count,wpm,filler_count,created_at",
+            headers=service_headers,
+            timeout=15.0,
+        ),
+    )
+
+    sessions = sess_resp.json() if sess_resp.status_code == 200 and isinstance(sess_resp.json(), list) else []
+    messages = msg_resp.json() if msg_resp.status_code == 200 and isinstance(msg_resp.json(), list) else []
+
+    session_mode_map: dict[str, str] = {}
+    mode_counts: dict[str, int] = {m: 0 for m in VALID_MODES}
+    mode_scores: dict[str, list[int]] = {m: [] for m in VALID_MODES}
+    dim_buckets: dict[str, list[int]] = {
+        "grammar": [],
+        "fluency": [],
+        "vocabulary": [],
+        "structure": [],
+    }
+    improvements: list[str] = []
+    strengths: list[str] = []
+    seen_imp: set[str] = set()
+    seen_str: set[str] = set()
+    recent_mistakes: list[dict] = []
+    seen_said: set[str] = set()
+
+    for s in sessions:
+        sid = str(s.get("id") or "")
+        mode = str(s.get("mode") or "conversation")
+        session_mode_map[sid] = mode
+        if mode in mode_counts:
+            mode_counts[mode] += 1
+        if isinstance(s.get("overall_score"), int) and mode in mode_scores:
+            mode_scores[mode].append(int(s["overall_score"]))
+
+        fb = s.get("feedback_json")
+        if isinstance(fb, dict):
+            sc = fb.get("scores")
+            if isinstance(sc, dict):
+                for k in dim_buckets:
+                    v = sc.get(k)
+                    if isinstance(v, (int, float)):
+                        dim_buckets[k].append(int(v))
+
+            for item in (fb.get("improvements") or []):
+                txt = str(item).strip()
+                key = txt.lower()
+                if txt and key not in seen_imp and len(improvements) < 6:
+                    seen_imp.add(key)
+                    improvements.append(txt)
+
+            for item in (fb.get("strengths") or []):
+                txt = str(item).strip()
+                key = txt.lower()
+                if txt and key not in seen_str and len(strengths) < 5:
+                    seen_str.add(key)
+                    strengths.append(txt)
+
+            for rw in (fb.get("top_rewrites") or []):
+                if isinstance(rw, dict) and rw.get("said") and rw.get("better"):
+                    said = str(rw["said"]).strip()
+                    skey = said.lower()[:60]
+                    if skey not in seen_said and len(recent_mistakes) < 8:
+                        seen_said.add(skey)
+                        recent_mistakes.append(
+                            {
+                                "mode": MODE_LABELS.get(mode, mode),
+                                "said": said,
+                                "better": str(rw["better"]).strip(),
+                                "why": str(rw.get("why") or "").strip(),
+                            }
+                        )
+
+    crutch_totals: dict[str, int] = {}
+    wpm_list: list[int] = []
+
+    for m in messages:
+        if isinstance(m.get("wpm"), int):
+            wpm_list.append(int(m["wpm"]))
+        corr = m.get("correction_json")
+        if not isinstance(corr, dict):
+            continue
+
+        for hit in (corr.get("fillers_found") or []):
+            if isinstance(hit, dict) and hit.get("word"):
+                w = str(hit["word"]).lower()
+                crutch_totals[w] = crutch_totals.get(w, 0) + int(hit.get("count") or 1)
+
+        if not corr.get("is_clean") and corr.get("better_version"):
+            said = str(m.get("content") or "").strip()
+            skey = said.lower()[:60]
+            if said and skey not in seen_said and len(recent_mistakes) < 8:
+                seen_said.add(skey)
+                mode = session_mode_map.get(str(m.get("session_id") or ""), "conversation")
+                recent_mistakes.append(
+                    {
+                        "mode": MODE_LABELS.get(mode, mode),
+                        "said": said[:220],
+                        "better": str(corr["better_version"]).strip()[:240],
+                        "why": str(corr.get("key_fix") or "").strip()[:200],
+                    }
+                )
+
+    dimensions = {
+        k: (round(sum(vals) / len(vals), 1) if vals else None)
+        for k, vals in dim_buckets.items()
+    }
+
+    top_crutches = [
+        {"word": w, "count": c}
+        for w, c in sorted(crutch_totals.items(), key=lambda x: -x[1])[:6]
+    ]
+
+    mode_summary = []
+    for m in VALID_MODES:
+        scores = mode_scores[m]
+        mode_summary.append(
+            {
+                "mode": m,
+                "label": MODE_LABELS[m],
+                "sessions": mode_counts[m],
+                "avg_score": (round(sum(scores) / len(scores)) if scores else None),
+            }
+        )
+
+    # Add deterministic coaching tips if scorecard improvements are still sparse
+    if top_crutches and len(improvements) < 6:
+        words_str = ", ".join(f'"{c["word"]}"' for c in top_crutches[:3])
+        tip = f"Cut back on repeated verbal crutches like {words_str} by pausing briefly instead."
+        if tip.lower() not in seen_imp:
+            improvements.append(tip)
+
+    for dim_key, label in (
+        ("grammar", "Grammar"),
+        ("fluency", "Fluency"),
+        ("structure", "Structure"),
+        ("vocabulary", "Vocabulary"),
+    ):
+        avg_val = dimensions.get(dim_key)
+        if avg_val is not None and avg_val < 7.5 and len(improvements) < 6:
+            tip = f"Focus on {label} (currently {avg_val}/10) by shadowing the Better phrasing tips aloud after each turn."
+            if tip.lower() not in seen_imp:
+                improvements.append(tip)
+
+    return {
+        "has_data": len(sessions) > 0 or len(messages) > 0,
+        "sessions_analyzed": len(sessions),
+        "turns_analyzed": len(messages),
+        "avg_wpm": (round(sum(wpm_list) / len(wpm_list)) if wpm_list else None),
+        "dimensions": dimensions,
+        "mode_summary": mode_summary,
+        "top_crutches": top_crutches,
+        "improvements": improvements,
+        "strengths": strengths,
+        "recent_mistakes": recent_mistakes,
+    }
 
 
 async def delete_comm_session(

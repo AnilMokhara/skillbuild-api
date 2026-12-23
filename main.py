@@ -21,8 +21,10 @@ from services.communication import (
     delete_comm_session,
     finish_comm_session,
     get_comm_session_detail,
+    get_comm_suggestions,
     handle_comm_turn,
     list_comm_sessions,
+    quick_start_comm_turn,
 )
 
 
@@ -1479,3 +1481,86 @@ async def remove_comm_session(
             raise HTTPException(status_code=400, detail=str(exc))
         except Exception as exc:
             raise HTTPException(status_code=500, detail=str(exc))
+
+
+class CommQuickTurnRequest(BaseModel):
+    mode: Literal["conversation", "gd", "viva", "polisher"] = "conversation"
+    content: str
+    duration_sec: float | None = None
+    difficulty: Literal["beginner", "intermediate", "advanced"] = "intermediate"
+    language_hint: str = "en"
+
+
+@app.get("/communication/suggestions")
+async def get_my_comm_suggestions(
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await get_comm_suggestions(
+                client, SUPABASE_URL, _service_headers(), user_id=user_id
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/communication/quick-turn")
+async def post_comm_quick_turn(
+    payload: CommQuickTurnRequest,
+    authorization: str | None = Header(default=None),
+    x_user_gemini_key: str | None = Header(default=None, alias="X-User-Gemini-Key"),
+):
+    async with httpx.AsyncClient(timeout=60) as client:
+        user_id = await _verify_user_token(client, authorization)
+        headers = _service_headers()
+
+        _, settings, cd_resp = await asyncio.gather(
+            _require_onboarded(client, user_id),
+            get_app_settings(client, SUPABASE_URL, headers),
+            client.post(
+                f"{SUPABASE_URL}/rest/v1/rpc/check_ai_cooldown",
+                headers={**headers, "Content-Type": "application/json"},
+                json={"p_user": user_id, "p_cooldown_seconds": 2},
+            ),
+        )
+
+        tutor_mode = settings.get("tutor_mode", "normal")
+        if tutor_mode == "paused":
+            raise HTTPException(
+                status_code=503,
+                detail="AI Coach is temporarily paused by the administrator.",
+            )
+        if tutor_mode == "byok_only" and not (x_user_gemini_key and x_user_gemini_key.strip()):
+            raise HTTPException(
+                status_code=503,
+                detail="High-traffic mode is active. Add your own free Gemini API key in Settings to continue.",
+            )
+
+        if cd_resp.status_code == 200 and cd_resp.json() is False:
+            raise HTTPException(
+                status_code=429,
+                detail="Please wait a moment before your next response.",
+            )
+
+        try:
+            return await quick_start_comm_turn(
+                client,
+                SUPABASE_URL,
+                headers,
+                user_id=user_id,
+                mode=payload.mode,
+                content=payload.content,
+                duration_sec=payload.duration_sec,
+                difficulty=payload.difficulty,
+                language_hint=payload.language_hint,
+                user_gemini_key=x_user_gemini_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError:
+            raise HTTPException(
+                status_code=503,
+                detail="All free AI providers are temporarily busy. Please try again in a minute, or add your own free Gemini key in Settings.",
+            )
