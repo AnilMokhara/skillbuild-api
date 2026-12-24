@@ -825,7 +825,7 @@ async def finish_comm_session(
         "strengths": [str(x).strip() for x in (parsed.get("strengths") or []) if str(x).strip()][:4],
         "improvements": [str(x).strip() for x in (parsed.get("improvements") or []) if str(x).strip()][:4],
         "top_rewrites": top_rewrites,
-        "next_drill": str(parsed.get("next_drill") or "Try a 2-minute spoken summary without verbal crutches.").strip(),
+        "next_drill": str(parsed.get("next_drill") or "Try a 2-minute spoken summary without filler words.").strip(),
         "stats": {
             "turns": len(user_turns),
             "total_words": total_words,
@@ -1008,7 +1008,7 @@ async def get_comm_suggestions(
     # Add deterministic coaching tips if scorecard improvements are still sparse
     if top_crutches and len(improvements) < 6:
         words_str = ", ".join(f'"{c["word"]}"' for c in top_crutches[:3])
-        tip = f"Cut back on repeated verbal crutches like {words_str} by pausing briefly instead."
+        tip = f"Cut back on repeated filler words like {words_str} by pausing briefly instead."
         if tip.lower() not in seen_imp:
             improvements.append(tip)
 
