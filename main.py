@@ -26,6 +26,8 @@ from services.communication import (
     handle_comm_turn,
     list_comm_sessions,
     quick_start_comm_turn,
+    create_live_call_session,
+    save_live_call_transcript,
 )
 
 
@@ -1635,3 +1637,97 @@ async def post_edit_comm_message(
                 status_code=503,
                 detail="All free AI providers are temporarily busy. Please try again in a minute.",
             )
+
+
+class CommLiveTokenRequest(BaseModel):
+    mode: Literal["conversation", "gd", "viva", "polisher"] = "conversation"
+    difficulty: Literal["beginner", "intermediate", "advanced"] = "intermediate"
+    language_hint: str = "en"
+    recent_context: list[dict] | None = None
+
+
+class CommLiveTurnItem(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str
+
+
+class CommLiveSaveRequest(BaseModel):
+    mode: Literal["conversation", "gd", "viva", "polisher"] = "conversation"
+    difficulty: Literal["beginner", "intermediate", "advanced"] = "intermediate"
+    language_hint: str = "en"
+    session_id: str | None = None
+    turns: list[CommLiveTurnItem]
+
+
+@app.post("/communication/live-token")
+async def post_comm_live_token(
+    payload: CommLiveTokenRequest,
+    authorization: str | None = Header(default=None),
+    x_user_gemini_key: str | None = Header(default=None, alias="X-User-Gemini-Key"),
+):
+    async with httpx.AsyncClient(timeout=35) as client:
+        user_id = await _verify_user_token(client, authorization)
+        headers = _service_headers()
+        _, settings = await asyncio.gather(
+            _require_onboarded(client, user_id),
+            get_app_settings(client, SUPABASE_URL, headers),
+        )
+
+        tutor_mode = settings.get("tutor_mode", "normal")
+        if tutor_mode == "paused":
+            raise HTTPException(
+                status_code=503,
+                detail="AI Coach is temporarily paused by the administrator.",
+            )
+
+        user_key = (x_user_gemini_key or "").strip()
+        if tutor_mode == "byok_only" and not user_key:
+            raise HTTPException(
+                status_code=503,
+                detail="High-traffic mode is active. Add your own free Gemini API key in Settings to start a live call.",
+            )
+
+        server_key = (
+            os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
+        ).strip()
+        effective_key = user_key or server_key
+
+        try:
+            return await create_live_call_session(
+                client,
+                api_key=effective_key,
+                mode=payload.mode,
+                difficulty=payload.difficulty,
+                language_hint=payload.language_hint,
+                recent_context=payload.recent_context,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+
+
+@app.post("/communication/live-save")
+async def post_comm_live_save(
+    payload: CommLiveSaveRequest,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=30) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await save_live_call_transcript(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                user_id=user_id,
+                mode=payload.mode,
+                difficulty=payload.difficulty,
+                language_hint=payload.language_hint,
+                turns=[t.model_dump() for t in payload.turns],
+                session_id=payload.session_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))

@@ -1250,3 +1250,285 @@ async def edit_comm_message(
         "provider": routed["provider"],
         "model": routed["model"],
     }
+
+
+def _build_live_system_prompt(
+    mode: str,
+    difficulty: str,
+    language_hint: str,
+    recent_context: list[dict] | None = None,
+) -> str:
+    mode_prompts = {
+        "conversation": (
+            "You are a warm, natural English speaking coach having a live phone conversation with a B.Tech student. "
+            "Keep replies concise (1 to 3 natural spoken sentences), ask one engaging follow-up question, and keep the flow moving."
+        ),
+        "gd": (
+            "You are a sharp, respectful Group Discussion panelist on a live voice call with a B.Tech student. "
+            "If no topic is set yet, propose an interesting tech or career GD topic and ask for their opening stance. "
+            "Keep each turn to 2 to 3 crisp spoken sentences, add a counter-angle, and invite their response."
+        ),
+        "viva": (
+            "You are a constructive technical viva and interview evaluator on a live voice call with a B.Tech CSE (AI & ML) student. "
+            "Ask one realistic question at a time, acknowledge strengths briefly, and probe deeper in 1 to 3 short spoken sentences."
+        ),
+        "polisher": (
+            "You are a real-time English phrasing coach on a live voice call. "
+            "When the student says a sentence, immediately give a cleaner, more natural way to say it in 1 short sentence, "
+            "mention the key reason briefly, and ask them to repeat it or try another sentence."
+        ),
+    }
+
+    diff_line = {
+        "beginner": "Use simple everyday vocabulary and speak clearly at a calm pace.",
+        "intermediate": "Use natural campus and workplace English.",
+        "advanced": "Use crisp professional interview-level English and challenge vague phrasing politely.",
+    }.get(difficulty, "Use natural campus and workplace English.")
+
+    lang_line = ""
+    if language_hint in ("te", "en-te"):
+        lang_line = " If the student sounds stuck, you may give one very brief clarifying hint in simple Telugu, then return immediately to English."
+    elif language_hint == "hi":
+        lang_line = " If the student sounds stuck, you may give one very brief clarifying hint in simple Hindi, then return immediately to English."
+
+    base = (
+        f"{mode_prompts.get(mode, mode_prompts['conversation'])} "
+        f"{diff_line}{lang_line} "
+        "Do NOT recite markdown, bullet points, or long grammar lectures mid-call?detailed grammar scorecards are generated after the call ends."
+    )
+
+    if recent_context:
+        lines = []
+        for item in recent_context[-6:]:
+            role = "Student" if item.get("role") == "user" else "Coach"
+            content = scrub_pii(str(item.get("content") or "").strip())[:300]
+            if content:
+                lines.append(f"{role}: {content}")
+        if lines:
+            base += "\n\nRecent conversation context (continue naturally from here):\n" + "\n".join(lines)
+
+    return base
+
+
+async def create_live_call_session(
+    client: httpx.AsyncClient,
+    *,
+    api_key: str,
+    mode: str,
+    difficulty: str = "intermediate",
+    language_hint: str = "en",
+    recent_context: list[dict] | None = None,
+) -> dict:
+    """Create a Gemini Live 1 interaction (store=false) and mint a short-lived ephemeral auth_token."""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise PermissionError(
+            "GEMINI_API_KEY is not configured on the server. Add it in Render env vars or enter your free Gemini key in Settings."
+        )
+
+    clean_mode = mode.strip().lower()
+    if clean_mode not in VALID_MODES:
+        clean_mode = "conversation"
+    clean_diff = difficulty.strip().lower()
+    if clean_diff not in VALID_DIFFICULTIES:
+        clean_diff = "intermediate"
+    clean_lang = language_hint.strip().lower()
+    if clean_lang not in VALID_LANG_HINTS:
+        clean_lang = "en"
+
+    system_instruction = _build_live_system_prompt(
+        clean_mode, clean_diff, clean_lang, recent_context
+    )
+
+    base_url = "https://generativelanguage.googleapis.com/v1beta"
+    headers = {
+        "x-goog-api-key": clean_key,
+        "Content-Type": "application/json",
+    }
+
+    create_payload = {
+        "model": "gemini-live-1",
+        "store": False,
+        "system_instruction": system_instruction,
+        "generation_config": {
+            "thinking_level": "minimal",
+            "speech_config": [{"voice": "Fola", "language": "en-US"}],
+        },
+    }
+
+    create_resp = await client.post(
+        f"{base_url}/interactions",
+        headers=headers,
+        json=create_payload,
+        timeout=20.0,
+    )
+    if create_resp.status_code not in (200, 201):
+        detail = create_resp.text[:240]
+        if create_resp.status_code == 429:
+            raise RuntimeError("Live voice quota or rate limit reached right now. Try again shortly or add your own Gemini key in Settings.")
+        raise RuntimeError(f"Could not start live voice session ({create_resp.status_code}): {detail}")
+
+    interaction_id = str(create_resp.json().get("id") or "").strip()
+    if not interaction_id:
+        raise RuntimeError("Gemini Live did not return an interaction ID.")
+
+    token_resp = await client.post(
+        f"{base_url}/interactions/{interaction_id}/auth_tokens",
+        headers=headers,
+        json={},
+        timeout=15.0,
+    )
+    if token_resp.status_code not in (200, 201):
+        raise RuntimeError(f"Could not mint live voice token ({token_resp.status_code}): {token_resp.text[:200]}")
+
+    token_data = token_resp.json()
+    auth_token = str(token_data.get("auth_token") or "").strip()
+    if not auth_token:
+        raise RuntimeError("Gemini Live did not return an ephemeral auth token.")
+
+    return {
+        "interaction_id": interaction_id,
+        "auth_token": auth_token,
+        "expires_at": token_data.get("expires_at"),
+        "model": "gemini-live-1",
+    }
+
+
+async def save_live_call_transcript(
+    client: httpx.AsyncClient,
+    supabase_url: str,
+    service_headers: dict[str, str],
+    *,
+    user_id: str,
+    mode: str,
+    difficulty: str,
+    language_hint: str,
+    turns: list[dict],
+    session_id: str | None = None,
+) -> dict:
+    """Persist completed Gemini Live voice call turns into comm_sessions & comm_messages."""
+    clean_mode = mode.strip().lower()
+    if clean_mode not in VALID_MODES:
+        clean_mode = "conversation"
+    clean_diff = difficulty.strip().lower()
+    if clean_diff not in VALID_DIFFICULTIES:
+        clean_diff = "intermediate"
+    clean_lang = language_hint.strip().lower()
+    if clean_lang not in VALID_LANG_HINTS:
+        clean_lang = "en"
+
+    cleaned_turns: list[dict] = []
+    for t in turns[:100]:
+        role = str(t.get("role") or "").strip().lower()
+        if role not in ("user", "assistant"):
+            continue
+        text = scrub_pii(str(t.get("content") or "").strip())[:2500]
+        if not text:
+            continue
+        if cleaned_turns and cleaned_turns[-1]["role"] == role:
+            cleaned_turns[-1]["content"] = (cleaned_turns[-1]["content"] + " " + text)[:2500]
+        else:
+            cleaned_turns.append({"role": role, "content": text})
+
+    if not cleaned_turns:
+        raise ValueError("No spoken transcript to save.")
+
+    post_headers = {
+        **service_headers,
+        "Content-Type": "application/json",
+        "Prefer": "return=representation",
+    }
+
+    session = None
+    if session_id:
+        clean_sid = _validate_safe_id(session_id, "session_id")
+        chk = await client.get(
+            f"{supabase_url}/rest/v1/comm_sessions?id=eq.{clean_sid}&user_id=eq.{user_id}&select=*",
+            headers=service_headers,
+            timeout=12.0,
+        )
+        if chk.status_code == 200 and chk.json():
+            session = chk.json()[0]
+
+    if session is None:
+        first_user = next((t["content"] for t in cleaned_turns if t["role"] == "user"), "")
+        scenario_title = (
+            _derive_session_title(clean_mode, first_user)
+            if first_user
+            else f"{MODE_LABELS.get(clean_mode, 'Voice Practice')} (Live Call)"
+        )
+        sess_resp = await client.post(
+            f"{supabase_url}/rest/v1/comm_sessions",
+            headers=post_headers,
+            json={
+                "user_id": user_id,
+                "mode": clean_mode,
+                "scenario": scenario_title,
+                "difficulty": clean_diff,
+                "language_hint": clean_lang,
+                "status": "active",
+            },
+            timeout=12.0,
+        )
+        if sess_resp.status_code not in (200, 201) or not sess_resp.json():
+            raise RuntimeError(f"Failed to create live session record: {sess_resp.text[:200]}")
+        session = sess_resp.json()[0]
+
+    base_ts = datetime.now(timezone.utc)
+    batch_rows: list[dict] = []
+    for idx, t in enumerate(cleaned_turns):
+        ts = base_ts + timedelta(milliseconds=idx * 10)
+        if t["role"] == "user":
+            metrics = analyze_speech_metrics(t["content"], None)
+            batch_rows.append(
+                {
+                    "session_id": session["id"],
+                    "user_id": user_id,
+                    "role": "user",
+                    "content": t["content"],
+                    "correction_json": {
+                        "is_clean": False,
+                        "better_version": "",
+                        "key_fix": "Live voice turn ? tap Finish & Score in the top dropdown for phrasing upgrades.",
+                        "vocab_upgrade": "",
+                        "helper_hint": "",
+                        "fillers_found": metrics["fillers_found"],
+                    },
+                    "word_count": metrics["word_count"],
+                    "wpm": None,
+                    "filler_count": metrics["filler_count"],
+                    "provider": None,
+                    "model": None,
+                    "created_at": ts.isoformat(),
+                }
+            )
+        else:
+            batch_rows.append(
+                {
+                    "session_id": session["id"],
+                    "user_id": user_id,
+                    "role": "assistant",
+                    "content": t["content"],
+                    "correction_json": None,
+                    "word_count": len(re.findall(r"[A-Za-z0-9']+", t["content"])),
+                    "wpm": None,
+                    "filler_count": 0,
+                    "provider": "gemini_live",
+                    "model": "gemini-live-1",
+                    "created_at": ts.isoformat(),
+                }
+            )
+
+    save_resp = await client.post(
+        f"{supabase_url}/rest/v1/comm_messages",
+        headers=post_headers,
+        json=batch_rows,
+        timeout=15.0,
+    )
+    saved_msgs = (
+        save_resp.json()
+        if save_resp.status_code in (200, 201) and isinstance(save_resp.json(), list)
+        else []
+    )
+
+    return {"session": session, "messages": saved_msgs}
