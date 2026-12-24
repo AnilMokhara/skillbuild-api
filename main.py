@@ -19,6 +19,7 @@ from services.communication import (
     COMMUNICATION_PRESETS,
     create_comm_session,
     delete_comm_session,
+    edit_comm_message,
     finish_comm_session,
     get_comm_session_detail,
     get_comm_suggestions,
@@ -1563,4 +1564,74 @@ async def post_comm_quick_turn(
             raise HTTPException(
                 status_code=503,
                 detail="All free AI providers are temporarily busy. Please try again in a minute, or add your own free Gemini key in Settings.",
+            )
+
+
+class CommEditMessageRequest(BaseModel):
+    content: str
+    language_hint: str | None = None
+    difficulty: str | None = None
+
+
+@app.post("/communication/sessions/{session_id}/messages/{message_id}/edit")
+async def post_edit_comm_message(
+    session_id: str,
+    message_id: str,
+    payload: CommEditMessageRequest,
+    authorization: str | None = Header(default=None),
+    x_user_gemini_key: str | None = Header(default=None, alias="X-User-Gemini-Key"),
+):
+    async with httpx.AsyncClient(timeout=60) as client:
+        user_id = await _verify_user_token(client, authorization)
+        headers = _service_headers()
+
+        _, settings, cd_resp = await asyncio.gather(
+            _require_onboarded(client, user_id),
+            get_app_settings(client, SUPABASE_URL, headers),
+            client.post(
+                f"{SUPABASE_URL}/rest/v1/rpc/check_ai_cooldown",
+                headers={**headers, "Content-Type": "application/json"},
+                json={"p_user": user_id, "p_cooldown_seconds": 2},
+            ),
+        )
+
+        tutor_mode = settings.get("tutor_mode", "normal")
+        if tutor_mode == "paused":
+            raise HTTPException(
+                status_code=503,
+                detail="AI Coach is temporarily paused by the administrator.",
+            )
+        if tutor_mode == "byok_only" and not (x_user_gemini_key and x_user_gemini_key.strip()):
+            raise HTTPException(
+                status_code=503,
+                detail="High-traffic mode is active. Add your own free Gemini API key in Settings to continue.",
+            )
+
+        if cd_resp.status_code == 200 and cd_resp.json() is False:
+            raise HTTPException(
+                status_code=429,
+                detail="Please wait a moment before editing your message.",
+            )
+
+        try:
+            return await edit_comm_message(
+                client,
+                SUPABASE_URL,
+                headers,
+                user_id=user_id,
+                session_id=session_id,
+                message_id=message_id,
+                content=payload.content,
+                language_hint=payload.language_hint,
+                difficulty=payload.difficulty,
+                user_gemini_key=x_user_gemini_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except RuntimeError:
+            raise HTTPException(
+                status_code=503,
+                detail="All free AI providers are temporarily busy. Please try again in a minute.",
             )

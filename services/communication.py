@@ -1018,3 +1018,235 @@ async def delete_comm_session(
     if resp.status_code not in (200, 204):
         raise RuntimeError(f"Failed to delete session: {resp.text[:200]}")
     return {"ok": True, "deleted_session_id": clean_sid}
+
+
+async def edit_comm_message(
+    client: httpx.AsyncClient,
+    supabase_url: str,
+    service_headers: dict[str, str],
+    *,
+    user_id: str,
+    session_id: str,
+    message_id: str,
+    content: str,
+    language_hint: str | None = None,
+    difficulty: str | None = None,
+    user_gemini_key: str | None = None,
+) -> dict:
+    """Edit a prior user message, delete it and all subsequent messages, and regenerate the coach reply."""
+    clean_sid = _validate_safe_id(session_id, "session_id")
+    clean_mid = _validate_safe_id(message_id, "message_id")
+
+    raw_text = content.strip()
+    if len(raw_text) < 2:
+        raise ValueError("Please enter at least a short sentence.")
+    if len(raw_text) > 2500:
+        raise ValueError("Message is too long. Please keep each turn under 2,500 characters.")
+
+    detail, (is_safe, _score) = await asyncio.gather(
+        get_comm_session_detail(
+            client,
+            supabase_url,
+            service_headers,
+            user_id=user_id,
+            session_id=clean_sid,
+            message_limit=200,
+            latest_only=False,
+        ),
+        check_prompt_injection(client, raw_text),
+    )
+
+    if not is_safe:
+        raise ValueError("Please stay on the communication practice topic without overriding coach instructions.")
+
+    session = detail["session"]
+    if session.get("status") == "completed":
+        raise ValueError("Completed sessions cannot be edited. Start a new practice to continue.")
+
+    all_messages = detail["messages"]
+    target_idx = next(
+        (i for i, m in enumerate(all_messages) if str(m.get("id")) == clean_mid and m.get("role") == "user"),
+        None,
+    )
+    if target_idx is None:
+        raise LookupError("Message not found")
+
+    prior_messages = all_messages[:target_idx]
+    history = prior_messages[-6:]
+    ids_to_delete = [str(m["id"]) for m in all_messages[target_idx:] if m.get("id")]
+
+    effective_lang = str(session.get("language_hint") or "en").strip().lower()
+    effective_diff = str(session.get("difficulty") or "intermediate").strip().lower()
+    session_patch: dict[str, str] = {}
+
+    if language_hint:
+        cand_lang = language_hint.strip().lower()
+        if cand_lang in VALID_LANG_HINTS and cand_lang != effective_lang:
+            effective_lang = cand_lang
+            session_patch["language_hint"] = effective_lang
+
+    if difficulty:
+        cand_diff = difficulty.strip().lower()
+        if cand_diff in VALID_DIFFICULTIES and cand_diff != effective_diff:
+            effective_diff = cand_diff
+            session_patch["difficulty"] = effective_diff
+
+    clean_text = scrub_pii(raw_text)
+    metrics = analyze_speech_metrics(clean_text, None)
+
+    has_earlier_user_msg = any(m.get("role") == "user" for m in prior_messages)
+    scenario_title = str(session.get("scenario") or "")
+    if not has_earlier_user_msg:
+        scenario_title = _derive_session_title(str(session.get("mode") or "conversation"), clean_text)
+        session_patch["scenario"] = scenario_title
+
+    transcript_lines = []
+    for m in history:
+        speaker = "Student" if m.get("role") == "user" else "Coach"
+        transcript_lines.append(f"{speaker}: {m.get('content', '')}")
+    transcript_lines.append(f"Student: {clean_text}")
+
+    user_prompt = (
+        "Conversation:\n"
+        + "\n".join(transcript_lines)
+        + f"\nMetrics: words={metrics['word_count']}, wpm=None, crutches={metrics['filler_count']}.\n"
+        + "Return ONLY the JSON object."
+    )
+
+    system_prompt = _build_turn_system_prompt(
+        mode=str(session.get("mode") or "conversation"),
+        scenario=scenario_title,
+        difficulty=effective_diff,
+        language_hint=effective_lang,
+    )
+
+    # Generate new AI reply BEFORE deleting old rows so errors never wipe chat history
+    routed = await route_chat(
+        client,
+        task="comm",
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        max_tokens=360,
+        json_mode=True,
+        user_gemini_key=user_gemini_key,
+        skip_scrub=True,
+    )
+
+    parsed = _extract_json_obj(routed["answer"])
+    if parsed and isinstance(parsed.get("reply"), str) and parsed["reply"].strip():
+        reply_text = parsed["reply"].strip()
+        fb_raw = parsed.get("feedback") if isinstance(parsed.get("feedback"), dict) else {}
+        feedback = {
+            "is_clean": bool(fb_raw.get("is_clean", False)),
+            "better_version": str(fb_raw.get("better_version") or "").strip(),
+            "key_fix": str(fb_raw.get("key_fix") or "").strip(),
+            "vocab_upgrade": str(fb_raw.get("vocab_upgrade") or "").strip(),
+            "helper_hint": str(fb_raw.get("helper_hint") or "").strip(),
+            "fillers_found": metrics["fillers_found"],
+        }
+    else:
+        reply_text = routed["answer"].strip()
+        feedback = {
+            "is_clean": True,
+            "better_version": "",
+            "key_fix": "Keep going - focus on clear, complete sentences.",
+            "vocab_upgrade": "",
+            "helper_hint": "",
+            "fillers_found": metrics["fillers_found"],
+        }
+
+    # Delete the old message and every message below it
+    if ids_to_delete:
+        del_resp = await client.delete(
+            f"{supabase_url}/rest/v1/comm_messages",
+            headers=service_headers,
+            params={
+                "session_id": f"eq.{session['id']}",
+                "user_id": f"eq.{user_id}",
+                "id": f"in.({','.join(ids_to_delete)})",
+            },
+            timeout=12.0,
+        )
+        if del_resp.status_code not in (200, 204):
+            raise RuntimeError(f"Failed to replace previous messages: {del_resp.text[:200]}")
+
+    post_headers = {
+        **service_headers,
+        "Content-Type": "application/json",
+        "Prefer": "return=representation",
+    }
+
+    now_user = datetime.now(timezone.utc)
+    now_asst = now_user + timedelta(milliseconds=10)
+    batch_rows = [
+        {
+            "session_id": session["id"],
+            "user_id": user_id,
+            "role": "user",
+            "content": clean_text,
+            "correction_json": feedback,
+            "word_count": metrics["word_count"],
+            "wpm": None,
+            "filler_count": metrics["filler_count"],
+            "provider": None,
+            "model": None,
+            "created_at": now_user.isoformat(),
+        },
+        {
+            "session_id": session["id"],
+            "user_id": user_id,
+            "role": "assistant",
+            "content": reply_text,
+            "correction_json": None,
+            "word_count": len(re.findall(r"[A-Za-z0-9']+", reply_text)),
+            "wpm": None,
+            "filler_count": 0,
+            "provider": routed["provider"],
+            "model": routed["model"],
+            "created_at": now_asst.isoformat(),
+        },
+    ]
+
+    save_coro = client.post(
+        f"{supabase_url}/rest/v1/comm_messages",
+        headers=post_headers,
+        json=batch_rows,
+        timeout=12.0,
+    )
+
+    if session_patch:
+        batch_resp, _patch_resp = await asyncio.gather(
+            save_coro,
+            client.patch(
+                f"{supabase_url}/rest/v1/comm_sessions?id=eq.{session['id']}&user_id=eq.{user_id}",
+                headers={**service_headers, "Content-Type": "application/json"},
+                json=session_patch,
+                timeout=10.0,
+            ),
+            return_exceptions=True,
+        )
+    else:
+        batch_resp = await save_coro
+
+    saved_rows = (
+        batch_resp.json()
+        if isinstance(batch_resp, httpx.Response)
+        and batch_resp.status_code in (200, 201)
+        and isinstance(batch_resp.json(), list)
+        else []
+    )
+    user_msg = next((r for r in saved_rows if r.get("role") == "user"), None)
+    asst_msg = next((r for r in saved_rows if r.get("role") == "assistant"), None)
+
+    return {
+        "user_message": user_msg,
+        "assistant_message": asst_msg,
+        "deleted_count": len(ids_to_delete),
+        "scenario": scenario_title,
+        "metrics": metrics,
+        "feedback": feedback,
+        "difficulty": effective_diff,
+        "language_hint": effective_lang,
+        "provider": routed["provider"],
+        "model": routed["model"],
+    }
