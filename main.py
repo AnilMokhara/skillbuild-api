@@ -28,6 +28,8 @@ from services.communication import (
     quick_start_comm_turn,
     create_live_call_session,
     save_live_call_transcript,
+    clear_empty_comm_sessions,
+    update_comm_session_settings,
 )
 
 
@@ -1643,6 +1645,7 @@ class CommLiveTokenRequest(BaseModel):
     mode: Literal["conversation", "gd", "viva", "polisher"] = "conversation"
     difficulty: Literal["beginner", "intermediate", "advanced"] = "intermediate"
     language_hint: str = "en"
+    extra_thinking_time: bool = False
     recent_context: list[dict] | None = None
 
 
@@ -1659,6 +1662,15 @@ class CommLiveSaveRequest(BaseModel):
     turns: list[CommLiveTurnItem]
 
 
+class CommUpdateSessionRequest(BaseModel):
+    difficulty: Literal["beginner", "intermediate", "advanced"] | None = None
+    language_hint: str | None = None
+
+
+class CommClearEmptyRequest(BaseModel):
+    exclude_session_id: str | None = None
+
+
 @app.post("/communication/live-token")
 async def post_comm_live_token(
     payload: CommLiveTokenRequest,
@@ -1668,9 +1680,14 @@ async def post_comm_live_token(
     async with httpx.AsyncClient(timeout=35) as client:
         user_id = await _verify_user_token(client, authorization)
         headers = _service_headers()
-        _, settings = await asyncio.gather(
+        _, settings, cd_resp = await asyncio.gather(
             _require_onboarded(client, user_id),
             get_app_settings(client, SUPABASE_URL, headers),
+            client.post(
+                f"{SUPABASE_URL}/rest/v1/rpc/check_ai_cooldown",
+                headers={**headers, "Content-Type": "application/json"},
+                json={"p_user": user_id, "p_cooldown_seconds": 5},
+            ),
         )
 
         tutor_mode = settings.get("tutor_mode", "normal")
@@ -1687,6 +1704,12 @@ async def post_comm_live_token(
                 detail="High-traffic mode is active. Add your own free Gemini API key in Settings to start a live call.",
             )
 
+        if cd_resp.status_code == 200 and cd_resp.json() is False:
+            raise HTTPException(
+                status_code=429,
+                detail="Please wait a few seconds before starting another live call.",
+            )
+
         server_key = (
             os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
         ).strip()
@@ -1699,6 +1722,7 @@ async def post_comm_live_token(
                 mode=payload.mode,
                 difficulty=payload.difficulty,
                 language_hint=payload.language_hint,
+                extra_thinking_time=payload.extra_thinking_time,
                 recent_context=payload.recent_context,
             )
         except PermissionError as exc:
@@ -1711,8 +1735,9 @@ async def post_comm_live_token(
 async def post_comm_live_save(
     payload: CommLiveSaveRequest,
     authorization: str | None = Header(default=None),
+    x_user_gemini_key: str | None = Header(default=None, alias="X-User-Gemini-Key"),
 ):
-    async with httpx.AsyncClient(timeout=30) as client:
+    async with httpx.AsyncClient(timeout=45) as client:
         user_id = await _verify_user_token(client, authorization)
         await _require_onboarded(client, user_id)
         try:
@@ -1726,8 +1751,56 @@ async def post_comm_live_save(
                 language_hint=payload.language_hint,
                 turns=[t.model_dump() for t in payload.turns],
                 session_id=payload.session_id,
+                user_gemini_key=x_user_gemini_key,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.patch("/communication/sessions/{session_id}")
+async def patch_comm_session(
+    session_id: str,
+    payload: CommUpdateSessionRequest,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await update_comm_session_settings(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                user_id=user_id,
+                session_id=session_id,
+                difficulty=payload.difficulty,
+                language_hint=payload.language_hint,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/communication/clear-empty-sessions")
+async def post_clear_empty_comm_sessions(
+    payload: CommClearEmptyRequest,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=25) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await clear_empty_comm_sessions(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                user_id=user_id,
+                exclude_session_id=payload.exclude_session_id,
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=500, detail=str(exc))

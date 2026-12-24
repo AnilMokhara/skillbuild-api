@@ -177,9 +177,30 @@ def _build_turn_system_prompt(mode: str, scenario: str, difficulty: str, languag
         ),
     }
 
+    structure_rules = {
+        "conversation": (
+            "Conversation structure options: Direct answer, One detail (brief reason/example), Pass it back (short follow-up question)."
+        ),
+        "gd": (
+            "GD PREP options: Point (clear stance), Reason (one logical why), Example (real tech/college example), Wrap-up."
+        ),
+        "viva": (
+            "Viva options: Headline (1-sentence definition/goal), Core mechanics (key steps/your role), Outcome or trade-off."
+        ),
+        "polisher": (
+            "Polisher option: Context (only mention if the sentence is ambiguous without audience/situation, e.g., professor email vs. chat)."
+        ),
+    }
+
     return f"""{mode_rules.get(mode, mode_rules["conversation"])}
 Context: {scenario} | Difficulty: {difficulty}
 {_language_hint_instruction(language_hint)}
+
+Adaptive structure_hint rule:
+{structure_rules.get(mode, structure_rules["conversation"])}
+- Return `structure_hint` ONLY if the student's message genuinely misses a needed structural element.
+- Give ONLY the single most helpful missing point (1 short actionable sentence, max 20 words). NEVER list all steps or the full framework.
+- If the message is already well-structured, or is just a greeting, short confirmation, or "give me a topic" request, set `structure_hint` to "".
 
 Return ONLY valid JSON (no markdown fences, no extra text):
 {{
@@ -188,12 +209,12 @@ Return ONLY valid JSON (no markdown fences, no extra text):
     "is_clean": false,
     "better_version": "Clearer, more natural version of what the student just said.",
     "key_fix": "1 short concrete grammar or phrasing tip (or praise if already clean).",
+    "structure_hint": "ONLY 1 missing structure tip if needed, otherwise empty string.",
     "vocab_upgrade": "Optional single stronger phrase, or empty string.",
     "helper_hint": "Optional 1-sentence Telugu/Hindi tip if requested, else empty string."
   }}
 }}
 If the student's English is already natural, set is_clean=true and keep better_version brief."""
-
 
 def _build_finish_system_prompt(mode: str, scenario: str, difficulty: str) -> str:
     return f"""Expert English communication evaluator assessing a B.Tech student's session.
@@ -437,6 +458,7 @@ async def quick_start_comm_turn(
             "better_version": str(fb_raw.get("better_version") or "").strip(),
             "key_fix": str(fb_raw.get("key_fix") or "").strip(),
             "vocab_upgrade": str(fb_raw.get("vocab_upgrade") or "").strip(),
+            "structure_hint": str(fb_raw.get("structure_hint") or "").strip()[:220],
             "helper_hint": str(fb_raw.get("helper_hint") or "").strip(),
             "fillers_found": metrics["fillers_found"],
         }
@@ -447,6 +469,7 @@ async def quick_start_comm_turn(
             "better_version": "",
             "key_fix": "Keep going - focus on clear, complete sentences.",
             "vocab_upgrade": "",
+            "structure_hint": "",
             "helper_hint": "",
             "fillers_found": metrics["fillers_found"],
         }
@@ -606,6 +629,7 @@ async def handle_comm_turn(
             "better_version": str(fb_raw.get("better_version") or "").strip(),
             "key_fix": str(fb_raw.get("key_fix") or "").strip(),
             "vocab_upgrade": str(fb_raw.get("vocab_upgrade") or "").strip(),
+            "structure_hint": str(fb_raw.get("structure_hint") or "").strip()[:220],
             "helper_hint": str(fb_raw.get("helper_hint") or "").strip(),
             "fillers_found": metrics["fillers_found"],
         }
@@ -616,6 +640,7 @@ async def handle_comm_turn(
             "better_version": "",
             "key_fix": "Keep going - focus on clear, complete sentences.",
             "vocab_upgrade": "",
+            "structure_hint": "",
             "helper_hint": "",
             "fillers_found": metrics["fillers_found"],
         }
@@ -724,10 +749,17 @@ async def finish_comm_session(
     wpm_vals = [int(m["wpm"]) for m in user_turns if isinstance(m.get("wpm"), int)]
     avg_wpm = round(sum(wpm_vals) / len(wpm_vals)) if wpm_vals else None
 
-    transcript = "\n".join(
-        f"{'Student' if m.get('role') == 'user' else 'Coach'}: {m.get('content', '')}"
-        for m in messages[-20:]
-    )
+    tx_lines: list[str] = []
+    tx_chars = 0
+    for m in reversed(messages[-60:]):
+        speaker = "Student" if m.get("role") == "user" else "Coach"
+        line = f"{speaker}: {str(m.get('content', '')).strip()}"
+        if tx_lines and tx_chars + len(line) > 9000:
+            break
+        tx_lines.append(line)
+        tx_chars += len(line) + 1
+    tx_lines.reverse()
+    transcript = "\n".join(tx_lines)
 
     user_prompt = (
         f"Transcript:\n{transcript}\n\n"
@@ -919,6 +951,7 @@ async def get_comm_suggestions(
     crutch_totals: dict[str, int] = {}
     wpm_list: list[int] = []
 
+    structure_hints_seen: list[str] = []
     for m in messages:
         if isinstance(m.get("wpm"), int):
             wpm_list.append(int(m["wpm"]))
@@ -930,6 +963,10 @@ async def get_comm_suggestions(
             if isinstance(hit, dict) and hit.get("word"):
                 w = str(hit["word"]).lower()
                 crutch_totals[w] = crutch_totals.get(w, 0) + int(hit.get("count") or 1)
+
+        sh = str(corr.get("structure_hint") or "").strip()
+        if sh and sh.lower() not in {x.lower() for x in structure_hints_seen} and len(structure_hints_seen) < 2:
+            structure_hints_seen.append(sh)
 
         if not corr.get("is_clean") and corr.get("better_version"):
             said = str(m.get("content") or "").strip()
@@ -986,6 +1023,11 @@ async def get_comm_suggestions(
             tip = f"Focus on {label} (currently {avg_val}/10) by shadowing the Better phrasing tips aloud after each turn."
             if tip.lower() not in seen_imp:
                 improvements.append(tip)
+
+    for sh in structure_hints_seen:
+        if len(improvements) < 6 and sh.lower() not in seen_imp:
+            seen_imp.add(sh.lower())
+            improvements.append(sh)
 
     return {
         "has_data": len(sessions) > 0 or len(messages) > 0,
@@ -1141,6 +1183,7 @@ async def edit_comm_message(
             "better_version": str(fb_raw.get("better_version") or "").strip(),
             "key_fix": str(fb_raw.get("key_fix") or "").strip(),
             "vocab_upgrade": str(fb_raw.get("vocab_upgrade") or "").strip(),
+            "structure_hint": str(fb_raw.get("structure_hint") or "").strip()[:220],
             "helper_hint": str(fb_raw.get("helper_hint") or "").strip(),
             "fillers_found": metrics["fillers_found"],
         }
@@ -1151,6 +1194,7 @@ async def edit_comm_message(
             "better_version": "",
             "key_fix": "Keep going - focus on clear, complete sentences.",
             "vocab_upgrade": "",
+            "structure_hint": "",
             "helper_hint": "",
             "fillers_found": metrics["fillers_found"],
         }
@@ -1256,6 +1300,7 @@ def _build_live_system_prompt(
     mode: str,
     difficulty: str,
     language_hint: str,
+    extra_thinking_time: bool = False,
     recent_context: list[dict] | None = None,
 ) -> str:
     mode_prompts = {
@@ -1285,6 +1330,14 @@ def _build_live_system_prompt(
         "advanced": "Use crisp professional interview-level English and challenge vague phrasing politely.",
     }.get(difficulty, "Use natural campus and workplace English.")
 
+    patience_line = ""
+    if extra_thinking_time:
+        patience_line = (
+            " The student enabled Extra Thinking Time: stay calm and patient, "
+            "do not rush them or jump in over brief 2-to-4-second pauses while they formulate their thoughts, "
+            "and speak at a relaxed, easy-to-follow pace."
+        )
+
     lang_line = ""
     if language_hint in ("te", "en-te"):
         lang_line = " If the student sounds stuck, you may give one very brief clarifying hint in simple Telugu, then return immediately to English."
@@ -1293,7 +1346,7 @@ def _build_live_system_prompt(
 
     base = (
         f"{mode_prompts.get(mode, mode_prompts['conversation'])} "
-        f"{diff_line}{lang_line} "
+        f"{diff_line}{patience_line}{lang_line} "
         "Do NOT recite markdown, bullet points, or long grammar lectures mid-call?detailed grammar scorecards are generated after the call ends."
     )
 
@@ -1317,6 +1370,7 @@ async def create_live_call_session(
     mode: str,
     difficulty: str = "intermediate",
     language_hint: str = "en",
+    extra_thinking_time: bool = False,
     recent_context: list[dict] | None = None,
 ) -> dict:
     """Create a Gemini Live 1 interaction (store=false) and mint a short-lived ephemeral auth_token."""
@@ -1337,7 +1391,7 @@ async def create_live_call_session(
         clean_lang = "en"
 
     system_instruction = _build_live_system_prompt(
-        clean_mode, clean_diff, clean_lang, recent_context
+        clean_mode, clean_diff, clean_lang, extra_thinking_time, recent_context
     )
 
     base_url = "https://generativelanguage.googleapis.com/v1beta"
@@ -1346,6 +1400,7 @@ async def create_live_call_session(
         "Content-Type": "application/json",
     }
 
+    idle_sec = 45 if extra_thinking_time else 30
     create_payload = {
         "model": "gemini-live-1",
         "store": False,
@@ -1353,6 +1408,11 @@ async def create_live_call_session(
         "generation_config": {
             "thinking_level": "minimal",
             "speech_config": [{"voice": "Fola", "language": "en-US"}],
+            "audio_config": {
+                "standby_config": {
+                    "idle_timeout_seconds": idle_sec,
+                }
+            },
         },
     }
 
@@ -1362,6 +1422,23 @@ async def create_live_call_session(
         json=create_payload,
         timeout=20.0,
     )
+
+    # Graceful fallback retry if an older/restricted tier rejects standby_config
+    if create_resp.status_code == 400 and "standby_config" in create_resp.text.lower():
+        fallback_payload = {
+            **create_payload,
+            "generation_config": {
+                "thinking_level": "minimal",
+                "speech_config": [{"voice": "Fola", "language": "en-US"}],
+            },
+        }
+        create_resp = await client.post(
+            f"{base_url}/interactions",
+            headers=headers,
+            json=fallback_payload,
+            timeout=20.0,
+        )
+
     if create_resp.status_code not in (200, 201):
         detail = create_resp.text[:240]
         if create_resp.status_code == 429:
@@ -1394,6 +1471,66 @@ async def create_live_call_session(
     }
 
 
+async def _analyze_live_user_turns(
+    client: httpx.AsyncClient,
+    *,
+    mode: str,
+    difficulty: str,
+    language_hint: str,
+    user_entries: list[tuple[int, str]],
+    user_gemini_key: str | None = None,
+) -> dict[int, dict]:
+    """Optional single-shot post-call batch phrasing + adaptive structure_hint review."""
+    if not user_entries:
+        return {}
+
+    target = user_entries[-10:]
+    lines = [f"[{idx}] {text}" for idx, text in target]
+    system_prompt = (
+        f"You are an English communication coach reviewing transcripts from a {mode} voice call "
+        f"(difficulty: {difficulty}). {_language_hint_instruction(language_hint)} "
+        "For each numbered student line, evaluate grammar, phrasing, and whether a SINGLE missing structure tip is needed. "
+        "Never list multiple structure steps. Leave structure_hint empty when not needed. "
+        'Return ONLY JSON: {"items": [{"idx": 0, "is_clean": true, "better_version": "", '
+        '"key_fix": "", "structure_hint": "", "vocab_upgrade": "", "helper_hint": ""}]}.'
+    )
+    user_prompt = "Student spoken turns:\n" + "\n".join(lines) + "\nReturn ONLY the JSON object."
+
+    try:
+        routed = await asyncio.wait_for(
+            route_chat(
+                client,
+                task="comm",
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                max_tokens=750,
+                json_mode=True,
+                user_gemini_key=user_gemini_key,
+                skip_scrub=True,
+            ),
+            timeout=15.0,
+        )
+        parsed = _extract_json_obj(routed["answer"])
+        items = parsed.get("items") if isinstance(parsed, dict) else None
+        if not isinstance(items, list):
+            return {}
+        out: dict[int, dict] = {}
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("idx"), int):
+                continue
+            out[int(item["idx"])] = {
+                "is_clean": bool(item.get("is_clean", False)),
+                "better_version": str(item.get("better_version") or "").strip()[:260],
+                "key_fix": str(item.get("key_fix") or "").strip()[:220],
+                "structure_hint": str(item.get("structure_hint") or "").strip()[:220],
+                "vocab_upgrade": str(item.get("vocab_upgrade") or "").strip()[:120],
+                "helper_hint": str(item.get("helper_hint") or "").strip()[:240],
+            }
+        return out
+    except Exception:
+        return {}
+
+
 async def save_live_call_transcript(
     client: httpx.AsyncClient,
     supabase_url: str,
@@ -1405,8 +1542,9 @@ async def save_live_call_transcript(
     language_hint: str,
     turns: list[dict],
     session_id: str | None = None,
+    user_gemini_key: str | None = None,
 ) -> dict:
-    """Persist completed Gemini Live voice call turns into comm_sessions & comm_messages."""
+    """Persist completed Gemini Live voice call turns into comm_sessions & comm_messages with optional phrasing fixes."""
     clean_mode = mode.strip().lower()
     if clean_mode not in VALID_MODES:
         clean_mode = "conversation"
@@ -1449,30 +1587,60 @@ async def save_live_call_transcript(
         )
         if chk.status_code == 200 and chk.json():
             session = chk.json()[0]
+            if session.get("difficulty") != clean_diff or session.get("language_hint") != clean_lang:
+                await client.patch(
+                    f"{supabase_url}/rest/v1/comm_sessions?id=eq.{clean_sid}&user_id=eq.{user_id}",
+                    headers={**service_headers, "Content-Type": "application/json"},
+                    json={"difficulty": clean_diff, "language_hint": clean_lang},
+                    timeout=10.0,
+                )
+                session["difficulty"] = clean_diff
+                session["language_hint"] = clean_lang
+
+    user_entries = [
+        (idx, t["content"])
+        for idx, t in enumerate(cleaned_turns)
+        if t["role"] == "user"
+    ]
+
+    # Run optional single-shot post-call phrasing review concurrently with session creation if new
+    review_coro = _analyze_live_user_turns(
+        client,
+        mode=clean_mode,
+        difficulty=clean_diff,
+        language_hint=clean_lang,
+        user_entries=user_entries,
+        user_gemini_key=user_gemini_key,
+    )
 
     if session is None:
-        first_user = next((t["content"] for t in cleaned_turns if t["role"] == "user"), "")
+        first_user = user_entries[0][1] if user_entries else ""
         scenario_title = (
             _derive_session_title(clean_mode, first_user)
             if first_user
             else f"{MODE_LABELS.get(clean_mode, 'Voice Practice')} (Live Call)"
         )
-        sess_resp = await client.post(
-            f"{supabase_url}/rest/v1/comm_sessions",
-            headers=post_headers,
-            json={
-                "user_id": user_id,
-                "mode": clean_mode,
-                "scenario": scenario_title,
-                "difficulty": clean_diff,
-                "language_hint": clean_lang,
-                "status": "active",
-            },
-            timeout=12.0,
+        sess_resp, feedback_map = await asyncio.gather(
+            client.post(
+                f"{supabase_url}/rest/v1/comm_sessions",
+                headers=post_headers,
+                json={
+                    "user_id": user_id,
+                    "mode": clean_mode,
+                    "scenario": scenario_title,
+                    "difficulty": clean_diff,
+                    "language_hint": clean_lang,
+                    "status": "active",
+                },
+                timeout=12.0,
+            ),
+            review_coro,
         )
         if sess_resp.status_code not in (200, 201) or not sess_resp.json():
             raise RuntimeError(f"Failed to create live session record: {sess_resp.text[:200]}")
         session = sess_resp.json()[0]
+    else:
+        feedback_map = await review_coro
 
     base_ts = datetime.now(timezone.utc)
     batch_rows: list[dict] = []
@@ -1480,20 +1648,29 @@ async def save_live_call_transcript(
         ts = base_ts + timedelta(milliseconds=idx * 10)
         if t["role"] == "user":
             metrics = analyze_speech_metrics(t["content"], None)
+            reviewed = feedback_map.get(idx)
+            if reviewed:
+                correction = {
+                    **reviewed,
+                    "fillers_found": metrics["fillers_found"],
+                }
+            else:
+                correction = {
+                    "is_clean": False,
+                    "better_version": "",
+                    "key_fix": "Live voice turn ? tap Finish & Score in the top menu for a full scorecard.",
+                    "structure_hint": "",
+                    "vocab_upgrade": "",
+                    "helper_hint": "",
+                    "fillers_found": metrics["fillers_found"],
+                }
             batch_rows.append(
                 {
                     "session_id": session["id"],
                     "user_id": user_id,
                     "role": "user",
                     "content": t["content"],
-                    "correction_json": {
-                        "is_clean": False,
-                        "better_version": "",
-                        "key_fix": "Live voice turn ? tap Finish & Score in the top dropdown for phrasing upgrades.",
-                        "vocab_upgrade": "",
-                        "helper_hint": "",
-                        "fillers_found": metrics["fillers_found"],
-                    },
+                    "correction_json": correction,
                     "word_count": metrics["word_count"],
                     "wpm": None,
                     "filler_count": metrics["filler_count"],
@@ -1525,10 +1702,103 @@ async def save_live_call_transcript(
         json=batch_rows,
         timeout=15.0,
     )
-    saved_msgs = (
-        save_resp.json()
-        if save_resp.status_code in (200, 201) and isinstance(save_resp.json(), list)
-        else []
-    )
+    if save_resp.status_code not in (200, 201):
+        raise RuntimeError(f"Failed to save live transcript messages: {save_resp.text[:200]}")
 
+    saved_msgs = save_resp.json() if isinstance(save_resp.json(), list) else []
     return {"session": session, "messages": saved_msgs}
+
+
+async def update_comm_session_settings(
+    client: httpx.AsyncClient,
+    supabase_url: str,
+    service_headers: dict[str, str],
+    *,
+    user_id: str,
+    session_id: str,
+    difficulty: str | None = None,
+    language_hint: str | None = None,
+) -> dict:
+    """Persist mid-session difficulty or coaching hint language updates immediately."""
+    clean_sid = _validate_safe_id(session_id, "session_id")
+    patch_body: dict[str, str] = {}
+    if difficulty is not None:
+        cand_diff = difficulty.strip().lower()
+        if cand_diff in VALID_DIFFICULTIES:
+            patch_body["difficulty"] = cand_diff
+    if language_hint is not None:
+        cand_lang = language_hint.strip().lower()
+        if cand_lang in VALID_LANG_HINTS:
+            patch_body["language_hint"] = cand_lang
+
+    if not patch_body:
+        raise ValueError("No valid settings provided to update.")
+
+    resp = await client.patch(
+        f"{supabase_url}/rest/v1/comm_sessions?id=eq.{clean_sid}&user_id=eq.{user_id}",
+        headers={
+            **service_headers,
+            "Content-Type": "application/json",
+            "Prefer": "return=representation",
+        },
+        json=patch_body,
+        timeout=12.0,
+    )
+    if resp.status_code not in (200, 201):
+        raise RuntimeError(f"Failed to update session settings: {resp.text[:200]}")
+    rows = resp.json() if isinstance(resp.json(), list) else []
+    if not rows:
+        raise LookupError("Communication session not found")
+    return {"session": rows[0]}
+
+
+async def clear_empty_comm_sessions(
+    client: httpx.AsyncClient,
+    supabase_url: str,
+    service_headers: dict[str, str],
+    *,
+    user_id: str,
+    exclude_session_id: str | None = None,
+) -> dict:
+    """Delete legacy or test sessions that have zero saved user turns."""
+    sess_resp, msg_resp = await asyncio.gather(
+        client.get(
+            f"{supabase_url}/rest/v1/comm_sessions?user_id=eq.{user_id}&select=id",
+            headers=service_headers,
+            timeout=15.0,
+        ),
+        client.get(
+            f"{supabase_url}/rest/v1/comm_messages?user_id=eq.{user_id}&role=eq.user&select=session_id",
+            headers=service_headers,
+            timeout=15.0,
+        ),
+    )
+    if sess_resp.status_code != 200 or msg_resp.status_code != 200:
+        raise RuntimeError("Failed to inspect communication sessions.")
+
+    all_ids = [str(r["id"]) for r in (sess_resp.json() or []) if r.get("id")]
+    non_empty = {str(r["session_id"]) for r in (msg_resp.json() or []) if r.get("session_id")}
+    excl = ""
+    if exclude_session_id:
+        try:
+            excl = _validate_safe_id(exclude_session_id, "exclude_session_id")
+        except ValueError:
+            excl = ""
+
+    empty_ids = [sid for sid in all_ids if sid not in non_empty and sid != excl]
+    if not empty_ids:
+        return {"ok": True, "deleted_count": 0, "deleted_ids": []}
+
+    # Delete in safe chunks of 50
+    for i in range(0, len(empty_ids), 50):
+        chunk = empty_ids[i : i + 50]
+        del_resp = await client.delete(
+            f"{supabase_url}/rest/v1/comm_sessions",
+            headers=service_headers,
+            params={"user_id": f"eq.{user_id}", "id": f"in.({','.join(chunk)})"},
+            timeout=15.0,
+        )
+        if del_resp.status_code not in (200, 204):
+            raise RuntimeError(f"Failed to delete empty sessions: {del_resp.text[:200]}")
+
+    return {"ok": True, "deleted_count": len(empty_ids), "deleted_ids": empty_ids}
