@@ -1102,9 +1102,6 @@ async def edit_comm_message(
         raise ValueError("Please stay on the communication practice topic without overriding coach instructions.")
 
     session = detail["session"]
-    if session.get("status") == "completed":
-        raise ValueError("Completed sessions cannot be edited. Start a new practice to continue.")
-
     all_messages = detail["messages"]
     target_idx = next(
         (i for i, m in enumerate(all_messages) if str(m.get("id")) == clean_mid and m.get("role") == "user"),
