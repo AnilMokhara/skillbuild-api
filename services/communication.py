@@ -1300,7 +1300,6 @@ def _build_live_system_prompt(
     mode: str,
     difficulty: str,
     language_hint: str,
-    extra_thinking_time: bool = False,
     recent_context: list[dict] | None = None,
 ) -> str:
     mode_prompts = {
@@ -1330,13 +1329,6 @@ def _build_live_system_prompt(
         "advanced": "Use crisp professional interview-level English and challenge vague phrasing politely.",
     }.get(difficulty, "Use natural campus and workplace English.")
 
-    patience_line = ""
-    if extra_thinking_time:
-        patience_line = (
-            " The student enabled Extra Thinking Time: stay calm and patient, "
-            "do not rush them or jump in over brief 2-to-4-second pauses while they formulate their thoughts, "
-            "and speak at a relaxed, easy-to-follow pace."
-        )
 
     lang_line = ""
     if language_hint in ("te", "en-te"):
@@ -1346,7 +1338,7 @@ def _build_live_system_prompt(
 
     base = (
         f"{mode_prompts.get(mode, mode_prompts['conversation'])} "
-        f"{diff_line}{patience_line}{lang_line} "
+        f"{diff_line}{lang_line} "
         "Do NOT recite markdown, bullet points, or long grammar lectures mid-call?detailed grammar scorecards are generated after the call ends."
     )
 
@@ -1370,7 +1362,6 @@ async def create_live_call_session(
     mode: str,
     difficulty: str = "intermediate",
     language_hint: str = "en",
-    extra_thinking_time: bool = False,
     recent_context: list[dict] | None = None,
 ) -> dict:
     """Create a Gemini Live 1 interaction (store=false) and mint a short-lived ephemeral auth_token."""
@@ -1391,7 +1382,7 @@ async def create_live_call_session(
         clean_lang = "en"
 
     system_instruction = _build_live_system_prompt(
-        clean_mode, clean_diff, clean_lang, extra_thinking_time, recent_context
+        clean_mode, clean_diff, clean_lang, recent_context
     )
 
     base_url = "https://generativelanguage.googleapis.com/v1beta"
@@ -1400,7 +1391,6 @@ async def create_live_call_session(
         "Content-Type": "application/json",
     }
 
-    idle_sec = 45 if extra_thinking_time else 30
     create_payload = {
         "model": "gemini-live-1",
         "store": False,
@@ -1408,11 +1398,6 @@ async def create_live_call_session(
         "generation_config": {
             "thinking_level": "minimal",
             "speech_config": [{"voice": "Fola", "language": "en-US"}],
-            "audio_config": {
-                "standby_config": {
-                    "idle_timeout_seconds": idle_sec,
-                }
-            },
         },
     }
 
@@ -1422,22 +1407,6 @@ async def create_live_call_session(
         json=create_payload,
         timeout=20.0,
     )
-
-    # Graceful fallback retry if an older/restricted tier rejects standby_config
-    if create_resp.status_code == 400 and "standby_config" in create_resp.text.lower():
-        fallback_payload = {
-            **create_payload,
-            "generation_config": {
-                "thinking_level": "minimal",
-                "speech_config": [{"voice": "Fola", "language": "en-US"}],
-            },
-        }
-        create_resp = await client.post(
-            f"{base_url}/interactions",
-            headers=headers,
-            json=fallback_payload,
-            timeout=20.0,
-        )
 
     if create_resp.status_code not in (200, 201):
         detail = create_resp.text[:240]

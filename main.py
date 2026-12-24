@@ -1645,7 +1645,6 @@ class CommLiveTokenRequest(BaseModel):
     mode: Literal["conversation", "gd", "viva", "polisher"] = "conversation"
     difficulty: Literal["beginner", "intermediate", "advanced"] = "intermediate"
     language_hint: str = "en"
-    extra_thinking_time: bool = False
     recent_context: list[dict] | None = None
 
 
@@ -1722,7 +1721,6 @@ async def post_comm_live_token(
                 mode=payload.mode,
                 difficulty=payload.difficulty,
                 language_hint=payload.language_hint,
-                extra_thinking_time=payload.extra_thinking_time,
                 recent_context=payload.recent_context,
             )
         except PermissionError as exc:
