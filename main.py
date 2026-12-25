@@ -1324,7 +1324,7 @@ async def start_comm_session(
 ):
     async with httpx.AsyncClient(timeout=20) as client:
         user_id = await _verify_user_token(client, authorization)
-        await _require_onboarded(client, user_id)
+        profile = await _require_onboarded(client, user_id)
         try:
             return await create_comm_session(
                 client,
@@ -1335,6 +1335,7 @@ async def start_comm_session(
                 scenario=payload.scenario,
                 difficulty=payload.difficulty,
                 language_hint=payload.language_hint,
+                profile=profile,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1374,7 +1375,7 @@ async def post_comm_turn(
         headers = _service_headers()
 
         # Run onboarding check, system controls, and cooldown in parallel (saves 2 sequential round-trips)
-        _, settings, cd_resp = await asyncio.gather(
+        profile, settings, cd_resp = await asyncio.gather(
             _require_onboarded(client, user_id),
             get_app_settings(client, SUPABASE_URL, headers),
             client.post(
@@ -1414,6 +1415,7 @@ async def post_comm_turn(
                 language_hint=payload.language_hint,
                 difficulty=payload.difficulty,
                 user_gemini_key=x_user_gemini_key,
+                profile=profile,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1434,7 +1436,7 @@ async def post_finish_comm_session(
 ):
     async with httpx.AsyncClient(timeout=60) as client:
         user_id = await _verify_user_token(client, authorization)
-        await _require_onboarded(client, user_id)
+        profile = await _require_onboarded(client, user_id)
         headers = _service_headers()
 
         settings = await get_app_settings(client, SUPABASE_URL, headers)
@@ -1458,6 +1460,7 @@ async def post_finish_comm_session(
                 user_id=user_id,
                 session_id=session_id,
                 user_gemini_key=x_user_gemini_key,
+                profile=profile,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1521,7 +1524,7 @@ async def post_comm_quick_turn(
         user_id = await _verify_user_token(client, authorization)
         headers = _service_headers()
 
-        _, settings, cd_resp = await asyncio.gather(
+        profile, settings, cd_resp = await asyncio.gather(
             _require_onboarded(client, user_id),
             get_app_settings(client, SUPABASE_URL, headers),
             client.post(
@@ -1561,6 +1564,7 @@ async def post_comm_quick_turn(
                 difficulty=payload.difficulty,
                 language_hint=payload.language_hint,
                 user_gemini_key=x_user_gemini_key,
+                profile=profile,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1589,7 +1593,7 @@ async def post_edit_comm_message(
         user_id = await _verify_user_token(client, authorization)
         headers = _service_headers()
 
-        _, settings, cd_resp = await asyncio.gather(
+        profile, settings, cd_resp = await asyncio.gather(
             _require_onboarded(client, user_id),
             get_app_settings(client, SUPABASE_URL, headers),
             client.post(
@@ -1629,6 +1633,7 @@ async def post_edit_comm_message(
                 language_hint=payload.language_hint,
                 difficulty=payload.difficulty,
                 user_gemini_key=x_user_gemini_key,
+                profile=profile,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1679,7 +1684,7 @@ async def post_comm_live_token(
     async with httpx.AsyncClient(timeout=35) as client:
         user_id = await _verify_user_token(client, authorization)
         headers = _service_headers()
-        _, settings, cd_resp = await asyncio.gather(
+        profile, settings, cd_resp = await asyncio.gather(
             _require_onboarded(client, user_id),
             get_app_settings(client, SUPABASE_URL, headers),
             client.post(
@@ -1722,6 +1727,10 @@ async def post_comm_live_token(
                 difficulty=payload.difficulty,
                 language_hint=payload.language_hint,
                 recent_context=payload.recent_context,
+                supabase_url=SUPABASE_URL,
+                service_headers=headers,
+                user_id=user_id,
+                profile=profile,
             )
         except PermissionError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
@@ -1737,7 +1746,7 @@ async def post_comm_live_save(
 ):
     async with httpx.AsyncClient(timeout=45) as client:
         user_id = await _verify_user_token(client, authorization)
-        await _require_onboarded(client, user_id)
+        profile = await _require_onboarded(client, user_id)
         try:
             return await save_live_call_transcript(
                 client,
@@ -1750,6 +1759,7 @@ async def post_comm_live_save(
                 turns=[t.model_dump() for t in payload.turns],
                 session_id=payload.session_id,
                 user_gemini_key=x_user_gemini_key,
+                profile=profile,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))

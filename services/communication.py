@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import random
 import re
 import httpx
 from services.ai_router import check_prompt_injection, route_chat
@@ -110,26 +111,435 @@ def _extract_json_obj(raw_text: str) -> dict | None:
             return None
 
 
-def _build_opening_message(mode: str, scenario: str, difficulty: str) -> str:
+_GENERIC_NAMES = {
+    "skillbuild", "admin", "student", "user", "test", "guest", "demo", "learner",
+}
+_DEFAULT_SCENARIO_LABELS = {
+    "ai conversation practice",
+    "group discussion",
+    "viva & pitch",
+    "grammar & sentence polisher",
+    "communication practice",
+    "ai conversation practice (live call)",
+    "group discussion (live call)",
+    "viva & pitch (live call)",
+    "grammar & sentence polisher (live call)",
+}
+_STOP_WORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "your", "about", "what",
+    "how", "when", "where", "which", "have", "into", "over", "more", "some", "one",
+    "two", "can", "will", "should", "would", "could", "talk", "explain", "share",
+    "tell", "ask", "give", "make", "like", "just", "very", "most", "really", "using",
+}
+
+CONVERSATION_STARTERS = [
+    ("problem solving", "a practical everyday problem you recently figured out without much help"),
+    ("simple explanation", "explaining a favorite app, movie, or everyday gadget in 45 seconds to a beginner"),
+    ("time and focus", "how you decide what deserves your energy when several tasks pile up at once"),
+    ("teamwork moment", "handling a situation where two people in a team want completely different approaches"),
+    ("skill learning", "a difficult skill you picked up from scratch and what clicked after making mistakes"),
+    ("opinion and trade-off", "whether convenience tools quietly make people better or worse at thinking independently"),
+    ("decision making", "a recent choice where you weighed two options and why you picked the one you did"),
+    ("local perspective", "describing a place, festival, or daily routine you know well to someone visiting for the first time"),
+    ("handling pressure", "how you stay clear and calm when you have to speak up with little time to prepare"),
+    ("future goals", "one practical communication or career habit you want to strengthen over the next three months"),
+    ("teaching back", "walking through any hobby, sport, or concept you know well as if teaching a curious friend"),
+    ("workplace scenario", "how you would politely update a teammate or manager when a deadline is slipping"),
+]
+
+GD_STARTERS = [
+    ("ai workplace", "Will AI tools create more high-skill opportunities or shrink entry-level roles over the next five years?"),
+    ("remote vs office", "Do early-career professionals learn faster working in person or in flexible remote teams?"),
+    ("attention economy", "Should platforms that profit from attention limit endless-scroll feeds for young adults?"),
+    ("skills vs grades", "Should hiring prioritize hands-on portfolios over academic scores and formal degrees?"),
+    ("cashless risk", "What are the biggest hidden risks of a society relying almost entirely on digital payments?"),
+    ("automation ethics", "When an automated system makes a costly mistake, who should carry the main responsibility?"),
+    ("short-form learning", "Is bite-sized short video learning hurting people's patience for deep problem solving?"),
+    ("english and opportunity", "Does strong English fluency level the playing field or unfairly filter out capable thinkers?"),
+    ("privacy convenience", "How much personal data is reasonable to trade for free, convenient everyday apps?"),
+    ("multitasking myth", "Does constant availability on chat apps improve teamwork or quietly lower work quality?"),
+    ("open vs closed tech", "Does open-source collaboration beat closed commercial research for long-term safety and progress?"),
+    ("urban growth", "Should growing cities invest first in public transit or wider roads and flyovers?"),
+]
+
+VIVA_STARTERS = [
+    ("concise headline", "starting with a crisp 30-second answer to a real problem you solved before diving into details"),
+    ("trade-off defense", "explaining two ways to solve a task and defending why you picked one over the other"),
+    ("non-technical audience", "explaining a core idea from your field simply enough for someone outside your field to follow"),
+    ("mistake and fix", "walking through a mistake or setback in your work, what caused it, and what changed after"),
+    ("role and ownership", "describing your specific contribution inside a group effort without sounding vague"),
+    ("tough follow-up", "handling a skeptical question calmly when you do not know every single detail"),
+    ("structured pitch", "pitching a practical improvement or idea in three beats: problem, approach, and expected impact"),
+    ("comparison drill", "contrasting two common concepts or methods clearly using one concrete example"),
+]
+
+POLISHER_STARTERS = [
+    ("polite disagreement", "politely disagreeing with a suggestion during a group discussion or meeting"),
+    ("concise update", "summarizing what you finished and what you need help with in two crisp sentences"),
+    ("professional request", "asking a mentor, manager, or senior politely for feedback or a short extension"),
+    ("self-intro polish", "tightening a natural two-sentence introduction without sounding memorized"),
+    ("clear follow-up", "asking someone to clarify a confusing instruction without sounding awkward"),
+    ("trim wordiness", "turning a long, hesitant explanation into a confident single-point answer"),
+    ("diplomatic decline", "saying no to an extra task politely while offering a practical alternative"),
+    ("meeting recap", "stating your main opinion clearly and passing the turn back smoothly"),
+]
+
+
+def _clean_prompt_text(raw: object, max_len: int = 120) -> str:
+    txt = re.sub(r"[\r\n\t]+", " ", str(raw or "")).strip()
+    txt = re.sub(r"\s+", " ", txt)
+    if not txt:
+        return ""
+    return scrub_pii(txt)[:max_len]
+
+
+def _sanitize_first_name(profile: dict | None) -> str:
+    if not isinstance(profile, dict):
+        return ""
+    raw = str(profile.get("username") or profile.get("name") or "").strip()
+    if not raw or "@" in raw:
+        return ""
+    scrubbed = scrub_pii(raw)
+    if "[" in scrubbed or "]" in scrubbed:
+        return ""
+    cleaned = re.sub(r"[^A-Za-z0-9 .-]", "", scrubbed).strip()
+    if not cleaned:
+        return ""
+    first = cleaned.split()[0][:20]
+    if len(first) < 2 or first.lower() in _GENERIC_NAMES or any(ch.isdigit() for ch in first):
+        return ""
+    return first
+
+
+def _sanitize_field(raw: object, max_len: int = 40) -> str:
+    txt = re.sub(r"[^A-Za-z0-9 &()/_.,-]", "", str(raw or "")).strip()
+    txt = re.sub(r"\s+", " ", txt)
+    if not txt or "@" in txt:
+        return ""
+    return txt[:max_len]
+
+
+def _pick_fresh_starter(
+    mode: str,
+    recent_topics: list[str],
+    branch: str,
+    weakest_dim: str | None,
+) -> tuple[str, str]:
+    rng = random.SystemRandom()
     if mode == "gd":
-        return (
-            "Welcome to Group Discussion! Share any topic you want to debate, "
-            "or just say 'give me a topic' and I will open with a statement for you to respond to."
+        pool = list(GD_STARTERS)
+    elif mode == "viva":
+        pool = list(VIVA_STARTERS)
+        if branch:
+            pool.append(
+                (
+                    "branch concept pitch",
+                    f"explaining one practical concept from {branch} clearly in under a minute, plus one real-world use",
+                )
+            )
+    elif mode == "polisher":
+        pool = list(POLISHER_STARTERS)
+    else:
+        pool = list(CONVERSATION_STARTERS)
+        if branch:
+            pool.append(
+                (
+                    "field curiosity",
+                    f"something interesting you noticed recently related to {branch} and why it caught your attention",
+                )
+            )
+        if weakest_dim == "structure":
+            pool.append(
+                (
+                    "structured opinion",
+                    "giving a sharp three-sentence view on a daily habit using one clear point, one reason, and one example",
+                )
+            )
+
+    recent_blob = " ".join(recent_topics).lower()
+    recent_words = {
+        w for w in re.findall(r"[a-z]{4,}", recent_blob) if w not in _STOP_WORDS
+    }
+
+    def overlaps_recent(item: tuple[str, str]) -> bool:
+        if not recent_words:
+            return False
+        tag, desc = item
+        tag_words = {w for w in re.findall(r"[a-z]{4,}", tag.lower()) if w not in _STOP_WORDS}
+        desc_words = {w for w in re.findall(r"[a-z]{4,}", desc.lower()) if w not in _STOP_WORDS}
+        shared = (tag_words | desc_words) & recent_words
+        return len(shared) >= 2 or (tag.lower() in recent_blob)
+
+    fresh = [item for item in pool if not overlaps_recent(item)]
+    return rng.choice(fresh or pool)
+
+
+def _assemble_learner_context(
+    *,
+    profile: dict | None,
+    mode: str,
+    difficulty: str,
+    sessions: list[dict],
+    messages: list[dict],
+) -> dict:
+    first_name = _sanitize_first_name(profile)
+    branch = _sanitize_field((profile or {}).get("branch"), 40)
+    regulation = _sanitize_field((profile or {}).get("regulation"), 16)
+    sem_raw = (profile or {}).get("semester")
+    semester = int(sem_raw) if isinstance(sem_raw, int) and 1 <= sem_raw <= 12 else None
+    dm_raw = (profile or {}).get("daily_minutes")
+    daily_minutes = int(dm_raw) if isinstance(dm_raw, int) and 5 <= dm_raw <= 300 else None
+
+    recent_topics: list[str] = []
+    seen_topics: set[str] = set()
+    dim_buckets: dict[str, list[int]] = {
+        "grammar": [],
+        "fluency": [],
+        "vocabulary": [],
+        "structure": [],
+    }
+    last_next_drill = ""
+
+    for s in sessions:
+        if not isinstance(s, dict):
+            continue
+        scen = _clean_prompt_text(s.get("scenario"), 90)
+        skey = scen.lower()
+        if scen and skey not in _DEFAULT_SCENARIO_LABELS and skey not in seen_topics:
+            seen_topics.add(skey)
+            if len(recent_topics) < 6:
+                recent_topics.append(scen)
+
+        fb = s.get("feedback_json")
+        if isinstance(fb, dict):
+            sc = fb.get("scores")
+            if isinstance(sc, dict):
+                for k in dim_buckets:
+                    v = sc.get(k)
+                    if isinstance(v, (int, float)):
+                        dim_buckets[k].append(int(v))
+            if not last_next_drill:
+                nd = _clean_prompt_text(fb.get("next_drill"), 120)
+                if nd:
+                    last_next_drill = nd
+
+    dim_avgs = {
+        k: (sum(vals) / len(vals))
+        for k, vals in dim_buckets.items()
+        if vals
+    }
+    weakest_dim = min(dim_avgs, key=dim_avgs.get) if dim_avgs else None
+    weakest_score = round(dim_avgs[weakest_dim], 1) if weakest_dim else None
+
+    crutch_totals: dict[str, int] = {}
+    wpm_vals: list[int] = []
+    recent_key_fixes: list[str] = []
+    seen_fixes: set[str] = set()
+
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        txt = str(m.get("content") or "")
+        for word, pat in FILLER_PATTERNS:
+            hits = len(pat.findall(txt))
+            if hits:
+                crutch_totals[word] = crutch_totals.get(word, 0) + hits
+        wpm_v = m.get("wpm")
+        if isinstance(wpm_v, int) and 30 <= wpm_v <= 260:
+            wpm_vals.append(wpm_v)
+
+        corr = m.get("correction_json")
+        if isinstance(corr, dict) and not corr.get("is_clean"):
+            kf = _clean_prompt_text(corr.get("key_fix"), 110)
+            kfl = kf.lower()
+            if (
+                kf
+                and "live voice turn" not in kfl
+                and "finish & score" not in kfl
+                and kfl not in seen_fixes
+                and len(recent_key_fixes) < 3
+            ):
+                seen_fixes.add(kfl)
+                recent_key_fixes.append(kf)
+
+    top_crutches = [
+        w for w, c in sorted(crutch_totals.items(), key=lambda x: -x[1])
+        if c >= 2
+    ][:2]
+    avg_wpm = round(sum(wpm_vals) / len(wpm_vals)) if wpm_vals else None
+
+    starter_tag, starter_angle = _pick_fresh_starter(mode, recent_topics, branch, weakest_dim)
+
+    return {
+        "first_name": first_name,
+        "branch": branch,
+        "semester": semester,
+        "regulation": regulation,
+        "daily_minutes": daily_minutes,
+        "session_count": len(sessions),
+        "recent_topics": recent_topics,
+        "weakest_dim": weakest_dim,
+        "weakest_score": weakest_score,
+        "top_crutches": top_crutches,
+        "avg_wpm": avg_wpm,
+        "recent_key_fixes": recent_key_fixes,
+        "last_next_drill": last_next_drill,
+        "starter_tag": starter_tag,
+        "starter_angle": starter_angle,
+        "difficulty": difficulty,
+    }
+
+
+def _learner_role_phrase(learner_context: dict | None) -> str:
+    if not learner_context:
+        return "an adult learner"
+    branch = learner_context.get("branch") or ""
+    sem = learner_context.get("semester")
+    if branch and sem:
+        return f"a Semester {sem} {branch} student"
+    if branch:
+        return f"a {branch} learner"
+    if sem:
+        return f"a college student (Semester {sem})"
+    return "an adult learner"
+
+
+def _format_learner_coaching_block(learner_context: dict | None, *, for_voice: bool = False) -> str:
+    if not learner_context:
+        return ""
+    lines: list[str] = []
+    if learner_context.get("first_name"):
+        lines.append(f"- Learner first name: {learner_context['first_name']} (use occasionally and naturally, not every reply).")
+    if learner_context.get("branch") or learner_context.get("semester"):
+        lines.append(f"- Background: {_learner_role_phrase(learner_context)}.")
+    if learner_context.get("session_count", 0) == 0:
+        lines.append("- Experience: First practice session ? keep the opening warm, concrete, and easy to enter.")
+
+    focus_bits: list[str] = []
+    if learner_context.get("weakest_dim"):
+        score = learner_context.get("weakest_score")
+        score_txt = f" (avg {score}/10)" if score is not None else ""
+        focus_bits.append(f"prioritize improving {learner_context['weakest_dim']}{score_txt}")
+    if learner_context.get("top_crutches"):
+        crutches = ", ".join(f'"{w}"' for w in learner_context["top_crutches"])
+        focus_bits.append(f"watch repeated filler words ({crutches}) and encourage crisp pauses")
+    avg_wpm = learner_context.get("avg_wpm")
+    if avg_wpm is not None:
+        if avg_wpm >= 165:
+            focus_bits.append(f"average pace is fast (~{avg_wpm} WPM) ? encourage brief pauses")
+        elif avg_wpm <= 95:
+            focus_bits.append(f"average pace is cautious (~{avg_wpm} WPM) ? encourage short confident phrases")
+    if focus_bits:
+        lines.append("- Active optimization focus: " + "; ".join(focus_bits) + ".")
+
+    if learner_context.get("recent_key_fixes"):
+        fixes = " | ".join(learner_context["recent_key_fixes"][:2])
+        lines.append(f"- Recurring patterns from prior turns: {fixes}")
+    if learner_context.get("last_next_drill"):
+        lines.append(f"- Previous recommended drill: {learner_context['last_next_drill']}")
+    if learner_context.get("recent_topics"):
+        avoid = "; ".join(learner_context["recent_topics"][:5])
+        lines.append(f"- Recent topics already covered (DO NOT repeat these): {avoid}")
+
+    if for_voice:
+        lines.append("- Coach silently: target ONE weakness at a time without reciting metrics or checklists aloud.")
+    else:
+        lines.append("- Prioritize the learner's single highest-impact improvement per turn rather than listing many fixes.")
+
+    return "Personalized learner profile (use silently to tailor coaching):\n" + "\n".join(lines)
+
+
+async def build_learner_comm_context(
+    client: httpx.AsyncClient,
+    supabase_url: str,
+    service_headers: dict[str, str],
+    *,
+    user_id: str,
+    mode: str,
+    difficulty: str,
+    profile: dict | None = None,
+) -> dict:
+    """Zero-LLM-cost per-user communication context from profile + recent sessions/messages."""
+    prof_data = profile
+    tasks = [
+        client.get(
+            f"{supabase_url}/rest/v1/comm_sessions"
+            f"?user_id=eq.{user_id}&order=created_at.desc&limit=12"
+            f"&select=id,mode,scenario,difficulty,status,overall_score,feedback_json,created_at",
+            headers=service_headers,
+            timeout=5.0,
+        ),
+        client.get(
+            f"{supabase_url}/rest/v1/comm_messages"
+            f"?user_id=eq.{user_id}&role=eq.user&order=created_at.desc&limit=25"
+            f"&select=content,correction_json,wpm,filler_count,created_at",
+            headers=service_headers,
+            timeout=5.0,
+        ),
+    ]
+    need_profile = prof_data is None
+    if need_profile:
+        tasks.append(
+            client.get(
+                f"{supabase_url}/rest/v1/profiles?id=eq.{user_id}&select=*",
+                headers=service_headers,
+                timeout=5.0,
+            )
         )
-    if mode == "viva":
-        return (
-            "Viva & Pitch practice is ready. Start your self-introduction, explain a project, "
-            "or ask me to quiz you on any CS/AI topic."
-        )
-    if mode == "polisher":
-        return (
-            "Grammar & Sentence Polisher is ready. Speak or type any sentence you want to sound "
-            "clearer and more natural, and I will polish it with a short explanation."
-        )
-    return (
-        "Hi! Ready for conversation practice. Talk about anything you like - your day, "
-        "a project, or an interview - or say 'give me a topic' to begin."
+
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    sess_res, msg_res = results[0], results[1]
+    sessions = (
+        sess_res.json()
+        if isinstance(sess_res, httpx.Response) and sess_res.status_code == 200 and isinstance(sess_res.json(), list)
+        else []
     )
+    messages = (
+        msg_res.json()
+        if isinstance(msg_res, httpx.Response) and msg_res.status_code == 200 and isinstance(msg_res.json(), list)
+        else []
+    )
+    if need_profile and len(results) > 2:
+        pr = results[2]
+        if isinstance(pr, httpx.Response) and pr.status_code == 200 and isinstance(pr.json(), list) and pr.json():
+            prof_data = pr.json()[0]
+
+    return _assemble_learner_context(
+        profile=prof_data,
+        mode=mode,
+        difficulty=difficulty,
+        sessions=sessions,
+        messages=messages,
+    )
+
+
+def _build_opening_message(
+    mode: str,
+    scenario: str,
+    difficulty: str,
+    learner_context: dict | None = None,
+) -> str:
+    ctx = learner_context or _assemble_learner_context(
+        profile=None, mode=mode, difficulty=difficulty, sessions=[], messages=[]
+    )
+    name = ctx.get("first_name") or ""
+    hi = f"Hi {name}! " if name else "Hi! "
+    starter = ctx.get("starter_angle") or "a topic you want to practice today"
+
+    focus_note = ""
+    if ctx.get("top_crutches"):
+        w = ctx["top_crutches"][0]
+        focus_note = f' Today, try pausing briefly instead of saying "{w}".'
+    elif ctx.get("weakest_dim"):
+        focus_note = f" Today's focus: sharpening your {ctx['weakest_dim']}."
+
+    if mode == "gd":
+        return f"{hi}Here is today's Group Discussion topic: {starter} What is your stance, and give one reason to back it up.{focus_note}"
+    if mode == "viva":
+        return f"{hi}Let's practice {starter}. Give me your first answer in 2 to 4 clear sentences.{focus_note}"
+    if mode == "polisher":
+        return f"{hi}Try saying or typing one sentence for this situation: {starter}. I will polish it into clear, natural English.{focus_note}"
+    return f"{hi}Let's kick off with something fresh: {starter}. Give me your quick take in 2 or 3 sentences!{focus_note}"
 
 
 def _derive_session_title(mode: str, clean_text: str) -> str:
@@ -153,27 +563,37 @@ def _language_hint_instruction(language_hint: str) -> str:
     return 'Set feedback.helper_hint to "".'
 
 
-def _build_turn_system_prompt(mode: str, scenario: str, difficulty: str, language_hint: str) -> str:
+def _build_turn_system_prompt(
+    mode: str,
+    scenario: str,
+    difficulty: str,
+    language_hint: str,
+    learner_context: dict | None = None,
+) -> str:
+    role_phrase = _learner_role_phrase(learner_context)
+    starter_angle = (learner_context or {}).get("starter_angle") or "an everyday or workplace topic"
+
     mode_rules = {
         "conversation": (
-            "Warm English speaking coach running a realistic conversation. "
-            "If the student asks for a topic, pick a relevant college/career topic right away. "
-            "Keep `reply` to 2-3 short natural sentences ending with 1 follow-up question."
+            f"Warm, sharp English speaking coach talking with {role_phrase}. "
+            f"Main goal: maximize real speaking improvement efficiently ? keep the learner doing most of the thinking. "
+            f"If the learner asks for a topic or just says hi, open directly with this fresh angle (do NOT default to generic college/project questions unless that is the angle): {starter_angle}. "
+            "Keep `reply` to 2-3 short natural sentences ending with 1 engaging follow-up question that pushes for clarity or a concrete reason."
         ),
         "gd": (
-            "Respectful Group Discussion panelist and moderator. "
-            "If the student asks for a topic, propose a sharp tech/career GD topic and ask for their stance. "
-            "Otherwise, acknowledge their point, introduce 1 counter-angle, and invite a reply (2-3 short sentences)."
+            f"Respectful Group Discussion panelist and moderator coaching {role_phrase}. "
+            f"If the learner asks for a topic or just says hi, propose this discussion statement and ask for their stance: {starter_angle}. "
+            "Otherwise, acknowledge their point, introduce 1 sharp counter-angle, and invite a structured reply (2-3 short sentences)."
         ),
         "viva": (
-            "Constructive technical viva and pitch evaluator. "
-            "If the student asks for a question, give 1 clear placement or CS viva question. "
-            "Otherwise, note 1 strength and ask 1 realistic follow-up probing question (2-3 short sentences)."
+            f"Constructive interview, viva, and pitch evaluator coaching {role_phrase}. "
+            f"If the learner asks for a question or just says hi, start with this angle tailored to their actual background: {starter_angle}. "
+            "Otherwise, note 1 strength briefly and ask 1 realistic probing follow-up question (2-3 short sentences)."
         ),
         "polisher": (
-            "Precision English grammar and phrasing coach. "
-            "In `reply` (2-3 short sentences), present the polished natural sentence, explain why it works, "
-            "and offer 1 quick practice follow-up."
+            f"Precision English grammar and phrasing coach helping {role_phrase}. "
+            f"If the learner just says hi or asks what to practice, give them a quick scenario to phrase naturally: {starter_angle}. "
+            "Otherwise, in `reply` (2-3 short sentences), present the polished natural sentence, briefly explain the single biggest improvement, and offer 1 quick practice follow-up."
         ),
     }
 
@@ -182,23 +602,26 @@ def _build_turn_system_prompt(mode: str, scenario: str, difficulty: str, languag
             "Conversation structure options: Direct answer, One detail (brief reason/example), Pass it back (short follow-up question)."
         ),
         "gd": (
-            "GD PREP options: Point (clear stance), Reason (one logical why), Example (real tech/college example), Wrap-up."
+            "GD PREP options: Point (clear stance), Reason (one logical why), Example (real-world or workplace example), Wrap-up."
         ),
         "viva": (
-            "Viva options: Headline (1-sentence definition/goal), Core mechanics (key steps/your role), Outcome or trade-off."
+            "Viva/Pitch options: Headline (1-sentence answer/goal), Core mechanics (key steps/your role), Outcome or trade-off."
         ),
         "polisher": (
-            "Polisher option: Context (only mention if the sentence is ambiguous without audience/situation, e.g., professor email vs. chat)."
+            "Polisher option: Context (only mention if the sentence is ambiguous without audience/situation, e.g., formal email vs. chat)."
         ),
     }
+
+    personal_block = _format_learner_coaching_block(learner_context, for_voice=False)
+    personal_section = f"\n{personal_block}\n" if personal_block else ""
 
     return f"""{mode_rules.get(mode, mode_rules["conversation"])}
 Context: {scenario} | Difficulty: {difficulty}
 {_language_hint_instruction(language_hint)}
-
+{personal_section}
 Adaptive structure_hint rule:
 {structure_rules.get(mode, structure_rules["conversation"])}
-- Return `structure_hint` ONLY if the student's message genuinely misses a needed structural element.
+- Return `structure_hint` ONLY if the learner's message genuinely misses a needed structural element.
 - Give ONLY the single most helpful missing point (1 short actionable sentence, max 20 words). NEVER list all steps or the full framework.
 - If the message is already well-structured, or is just a greeting, short confirmation, or "give me a topic" request, set `structure_hint` to "".
 
@@ -207,18 +630,29 @@ Return ONLY valid JSON (no markdown fences, no extra text):
   "reply": "Plain spoken English reply (no markdown stars, lists, or LaTeX).",
   "feedback": {{
     "is_clean": false,
-    "better_version": "Clearer, more natural version of what the student just said.",
+    "better_version": "Clearer, more natural version of what the learner just said.",
     "key_fix": "1 short concrete grammar or phrasing tip (or praise if already clean).",
     "structure_hint": "ONLY 1 missing structure tip if needed, otherwise empty string.",
     "vocab_upgrade": "Optional single stronger phrase, or empty string.",
     "helper_hint": "Optional 1-sentence Telugu/Hindi tip if requested, else empty string."
   }}
 }}
-If the student's English is already natural, set is_clean=true and keep better_version brief."""
+If the learner's English is already natural, set is_clean=true and keep better_version brief."""
 
-def _build_finish_system_prompt(mode: str, scenario: str, difficulty: str) -> str:
-    return f"""Expert English communication evaluator assessing a B.Tech student's session.
+
+def _build_finish_system_prompt(
+    mode: str,
+    scenario: str,
+    difficulty: str,
+    learner_context: dict | None = None,
+) -> str:
+    role_phrase = _learner_role_phrase(learner_context)
+    personal_block = _format_learner_coaching_block(learner_context, for_voice=False)
+    personal_section = f"\n{personal_block}\n" if personal_block else ""
+    return f"""Expert English communication evaluator assessing a session for {role_phrase}.
 Mode: {mode} | Topic: {scenario} | Difficulty: {difficulty}
+{personal_section}
+Focus on honest, high-leverage feedback that improves real spoken and written communication quickly. Build `next_drill` around the learner's actual weak spot from this session (and avoid repeating the previous drill if already practiced).
 
 Return ONLY valid JSON (no markdown fences):
 {{
@@ -227,10 +661,10 @@ Return ONLY valid JSON (no markdown fences):
   "summary": "2-sentence honest overall assessment.",
   "strengths": ["Strength 1", "Strength 2"],
   "improvements": ["Actionable improvement 1", "Actionable improvement 2"],
-  "top_rewrites": [{{"said": "Actual student quote", "better": "Improved phrasing", "why": "Short reason"}}],
+  "top_rewrites": [{{"said": "Actual learner quote", "better": "Improved phrasing", "why": "Short reason"}}],
   "next_drill": "One specific 5-minute drill to try next."
 }}
-Rules: overall_score 0-100, sub-scores 1-10, top_rewrites max 3 using ONLY actual student lines."""
+Rules: overall_score 0-100, sub-scores 1-10, top_rewrites max 3 using ONLY actual learner lines."""
 
 
 async def list_comm_sessions(
@@ -263,6 +697,7 @@ async def create_comm_session(
     scenario: str,
     difficulty: str = "intermediate",
     language_hint: str = "en",
+    profile: dict | None = None,
 ) -> dict:
     clean_mode = mode.strip().lower()
     if clean_mode not in VALID_MODES:
@@ -301,7 +736,16 @@ async def create_comm_session(
         raise RuntimeError(f"Failed to create session: {sess_resp.text[:200]}")
 
     session = sess_resp.json()[0]
-    opening = _build_opening_message(clean_mode, clean_scenario, clean_diff)
+    learner_ctx = await build_learner_comm_context(
+        client,
+        supabase_url,
+        service_headers,
+        user_id=user_id,
+        mode=clean_mode,
+        difficulty=clean_diff,
+        profile=profile,
+    )
+    opening = _build_opening_message(clean_mode, clean_scenario, clean_diff, learner_ctx)
 
     msg_resp = await client.post(
         f"{supabase_url}/rest/v1/comm_messages",
@@ -372,6 +816,7 @@ async def quick_start_comm_turn(
     difficulty: str = "intermediate",
     language_hint: str = "en",
     user_gemini_key: str | None = None,
+    profile: dict | None = None,
 ) -> dict:
     """Create a session + run the first AI turn in a single fast request."""
     clean_mode = mode.strip().lower()
@@ -392,7 +837,18 @@ async def quick_start_comm_turn(
     if len(raw_text) > 2500:
         raise ValueError("Message is too long. Please keep each turn under 2,500 characters.")
 
-    is_safe, _score = await check_prompt_injection(client, raw_text)
+    (is_safe, _score), learner_ctx = await asyncio.gather(
+        check_prompt_injection(client, raw_text),
+        build_learner_comm_context(
+            client,
+            supabase_url,
+            service_headers,
+            user_id=user_id,
+            mode=clean_mode,
+            difficulty=clean_diff,
+            profile=profile,
+        ),
+    )
     if not is_safe:
         raise ValueError("Please stay on the communication practice topic without overriding coach instructions.")
 
@@ -411,6 +867,7 @@ async def quick_start_comm_turn(
         scenario=scenario_title,
         difficulty=clean_diff,
         language_hint=clean_lang,
+        learner_context=learner_ctx,
     )
     user_prompt = (
         f"Student: {clean_text}\n"
@@ -544,6 +1001,7 @@ async def handle_comm_turn(
     language_hint: str | None = None,
     difficulty: str | None = None,
     user_gemini_key: str | None = None,
+    profile: dict | None = None,
 ) -> dict:
     raw_text = content.strip()
     if len(raw_text) < 2:
@@ -551,7 +1009,7 @@ async def handle_comm_turn(
     if len(raw_text) > 2500:
         raise ValueError("Message is too long. Please keep each turn under 2,500 characters.")
 
-    detail, (is_safe, _score) = await asyncio.gather(
+    detail, (is_safe, _score), learner_ctx = await asyncio.gather(
         get_comm_session_detail(
             client,
             supabase_url,
@@ -562,6 +1020,15 @@ async def handle_comm_turn(
             latest_only=True,
         ),
         check_prompt_injection(client, raw_text),
+        build_learner_comm_context(
+            client,
+            supabase_url,
+            service_headers,
+            user_id=user_id,
+            mode="conversation",
+            difficulty=(difficulty or "intermediate").strip().lower(),
+            profile=profile,
+        ),
     )
 
     if not is_safe:
@@ -602,11 +1069,17 @@ async def handle_comm_turn(
         + "Return ONLY the JSON object."
     )
 
+    mode_now = str(session.get("mode") or "conversation")
+    if mode_now != "conversation":
+        learner_ctx["starter_tag"], learner_ctx["starter_angle"] = _pick_fresh_starter(
+            mode_now, learner_ctx.get("recent_topics") or [], learner_ctx.get("branch") or "", learner_ctx.get("weakest_dim")
+        )
     system_prompt = _build_turn_system_prompt(
-        mode=str(session.get("mode") or "conversation"),
+        mode=mode_now,
         scenario=str(session.get("scenario") or ""),
         difficulty=effective_diff,
         language_hint=effective_lang,
+        learner_context=learner_ctx,
     )
 
     routed = await route_chat(
@@ -733,9 +1206,21 @@ async def finish_comm_session(
     user_id: str,
     session_id: str,
     user_gemini_key: str | None = None,
+    profile: dict | None = None,
 ) -> dict:
-    detail = await get_comm_session_detail(
-        client, supabase_url, service_headers, user_id=user_id, session_id=session_id
+    detail, learner_ctx = await asyncio.gather(
+        get_comm_session_detail(
+            client, supabase_url, service_headers, user_id=user_id, session_id=session_id
+        ),
+        build_learner_comm_context(
+            client,
+            supabase_url,
+            service_headers,
+            user_id=user_id,
+            mode="conversation",
+            difficulty="intermediate",
+            profile=profile,
+        ),
     )
     session = detail["session"]
     messages = detail["messages"]
@@ -772,6 +1257,7 @@ async def finish_comm_session(
         mode=str(session.get("mode") or "conversation"),
         scenario=str(session.get("scenario") or ""),
         difficulty=str(session.get("difficulty") or "intermediate"),
+        learner_context=learner_ctx,
     )
 
     routed = await route_chat(
@@ -1074,6 +1560,7 @@ async def edit_comm_message(
     language_hint: str | None = None,
     difficulty: str | None = None,
     user_gemini_key: str | None = None,
+    profile: dict | None = None,
 ) -> dict:
     """Edit a prior user message, delete it and all subsequent messages, and regenerate the coach reply."""
     clean_sid = _validate_safe_id(session_id, "session_id")
@@ -1085,7 +1572,7 @@ async def edit_comm_message(
     if len(raw_text) > 2500:
         raise ValueError("Message is too long. Please keep each turn under 2,500 characters.")
 
-    detail, (is_safe, _score) = await asyncio.gather(
+    detail, (is_safe, _score), learner_ctx = await asyncio.gather(
         get_comm_session_detail(
             client,
             supabase_url,
@@ -1096,6 +1583,15 @@ async def edit_comm_message(
             latest_only=False,
         ),
         check_prompt_injection(client, raw_text),
+        build_learner_comm_context(
+            client,
+            supabase_url,
+            service_headers,
+            user_id=user_id,
+            mode="conversation",
+            difficulty=(difficulty or "intermediate").strip().lower(),
+            profile=profile,
+        ),
     )
 
     if not is_safe:
@@ -1152,11 +1648,17 @@ async def edit_comm_message(
         + "Return ONLY the JSON object."
     )
 
+    mode_now = str(session.get("mode") or "conversation")
+    if mode_now != "conversation":
+        learner_ctx["starter_tag"], learner_ctx["starter_angle"] = _pick_fresh_starter(
+            mode_now, learner_ctx.get("recent_topics") or [], learner_ctx.get("branch") or "", learner_ctx.get("weakest_dim")
+        )
     system_prompt = _build_turn_system_prompt(
-        mode=str(session.get("mode") or "conversation"),
+        mode=mode_now,
         scenario=scenario_title,
         difficulty=effective_diff,
         language_hint=effective_lang,
+        learner_context=learner_ctx,
     )
 
     # Generate new AI reply BEFORE deleting old rows so errors never wipe chat history
@@ -1298,56 +1800,74 @@ def _build_live_system_prompt(
     difficulty: str,
     language_hint: str,
     recent_context: list[dict] | None = None,
+    learner_context: dict | None = None,
 ) -> str:
+    role_phrase = _learner_role_phrase(learner_context)
+    starter_angle = (learner_context or {}).get("starter_angle") or "an everyday or workplace topic"
+
     mode_prompts = {
         "conversation": (
-            "You are a warm, natural English speaking coach having a live phone conversation with a B.Tech student. "
-            "Keep replies concise (1 to 3 natural spoken sentences), ask one engaging follow-up question, and keep the flow moving."
+            f"You are a warm, sharp English speaking coach having a live phone conversation with {role_phrase}. "
+            "Your main goal is to improve this learner's real spoken English efficiently ? keep your turns to 1 to 3 natural spoken sentences so the learner speaks most of the time, "
+            "gently push for clear reasons or concrete examples, and keep the flow moving."
         ),
         "gd": (
-            "You are a sharp, respectful Group Discussion panelist on a live voice call with a B.Tech student. "
-            "If no topic is set yet, propose an interesting tech or career GD topic and ask for their opening stance. "
-            "Keep each turn to 2 to 3 crisp spoken sentences, add a counter-angle, and invite their response."
+            f"You are a sharp, respectful Group Discussion panelist on a live voice call with {role_phrase}. "
+            "Keep each turn to 2 to 3 crisp spoken sentences, add one fair counter-angle, and invite a structured reply with a reason and example."
         ),
         "viva": (
-            "You are a constructive technical viva and interview evaluator on a live voice call with a B.Tech CSE (AI & ML) student. "
-            "Ask one realistic question at a time, acknowledge strengths briefly, and probe deeper in 1 to 3 short spoken sentences."
+            f"You are a constructive viva, interview, and pitch evaluator on a live voice call with {role_phrase}. "
+            "Ask one realistic question at a time suited to their actual background, acknowledge strengths briefly, and probe deeper in 1 to 3 short spoken sentences."
         ),
         "polisher": (
-            "You are a real-time English phrasing coach on a live voice call. "
-            "When the student says a sentence, immediately give a cleaner, more natural way to say it in 1 short sentence, "
-            "mention the key reason briefly, and ask them to repeat it or try another sentence."
+            f"You are a real-time English phrasing coach on a live voice call with {role_phrase}. "
+            "When the learner says a sentence, immediately give a cleaner, more natural way to say it in 1 short sentence, "
+            "mention the single most useful reason briefly, and ask them to repeat it or try another sentence."
         ),
     }
 
     diff_line = {
         "beginner": "Use simple everyday vocabulary and speak clearly at a calm pace.",
-        "intermediate": "Use natural campus and workplace English.",
+        "intermediate": "Use natural everyday and workplace English.",
         "advanced": "Use crisp professional interview-level English and challenge vague phrasing politely.",
-    }.get(difficulty, "Use natural campus and workplace English.")
-
+    }.get(difficulty, "Use natural everyday and workplace English.")
 
     lang_line = ""
     if language_hint in ("te", "en-te"):
-        lang_line = " If the student sounds stuck, you may give one very brief clarifying hint in simple Telugu, then return immediately to English."
+        lang_line = " If the learner sounds stuck, you may give one very brief clarifying hint in simple Telugu, then return immediately to English."
     elif language_hint == "hi":
-        lang_line = " If the student sounds stuck, you may give one very brief clarifying hint in simple Hindi, then return immediately to English."
+        lang_line = " If the learner sounds stuck, you may give one very brief clarifying hint in simple Hindi, then return immediately to English."
 
     base = (
         f"{mode_prompts.get(mode, mode_prompts['conversation'])} "
         f"{diff_line}{lang_line} "
-        "Do NOT recite markdown, bullet points, or long grammar lectures mid-call?detailed grammar scorecards are generated after the call ends."
+        "Do NOT recite markdown, bullet points, or long grammar lectures mid-call ? detailed grammar scorecards are generated after the call ends."
     )
 
+    personal_block = _format_learner_coaching_block(learner_context, for_voice=True)
+    if personal_block:
+        base += "\n\n" + personal_block
+
+    has_prior_turns = False
     if recent_context:
         lines = []
         for item in recent_context[-6:]:
-            role = "Student" if item.get("role") == "user" else "Coach"
+            role = "Learner" if item.get("role") == "user" else "Coach"
             content = scrub_pii(str(item.get("content") or "").strip())[:300]
             if content:
                 lines.append(f"{role}: {content}")
         if lines:
-            base += "\n\nRecent conversation context (continue naturally from here):\n" + "\n".join(lines)
+            has_prior_turns = True
+            base += "\n\nRecent conversation context (continue naturally from here ? do NOT restart with a generic topic):\n" + "\n".join(lines)
+
+    if not has_prior_turns:
+        first_name = (learner_context or {}).get("first_name") or ""
+        greet_hint = f"greet {first_name} naturally" if first_name else "greet briefly"
+        base += (
+            f"\n\nFRESH CALL OPENER RULE: On your very first reply, {greet_hint} and jump straight into ONE natural, specific starter question "
+            f"based on this session's assigned angle: \"{starter_angle}\". "
+            "Do NOT fall back to generic 'tell me about your college and projects' questions unless that is explicitly part of the assigned angle."
+        )
 
     return base
 
@@ -1360,6 +1880,11 @@ async def create_live_call_session(
     difficulty: str = "intermediate",
     language_hint: str = "en",
     recent_context: list[dict] | None = None,
+    supabase_url: str | None = None,
+    service_headers: dict[str, str] | None = None,
+    user_id: str | None = None,
+    profile: dict | None = None,
+    learner_context: dict | None = None,
 ) -> dict:
     """Create a Gemini Live 1 interaction (store=false) and mint a short-lived ephemeral auth_token."""
     clean_key = (api_key or "").strip()
@@ -1378,8 +1903,29 @@ async def create_live_call_session(
     if clean_lang not in VALID_LANG_HINTS:
         clean_lang = "en"
 
+    resolved_ctx = learner_context
+    if resolved_ctx is None:
+        if supabase_url and service_headers and user_id:
+            resolved_ctx = await build_learner_comm_context(
+                client,
+                supabase_url,
+                service_headers,
+                user_id=user_id,
+                mode=clean_mode,
+                difficulty=clean_diff,
+                profile=profile,
+            )
+        else:
+            resolved_ctx = _assemble_learner_context(
+                profile=profile,
+                mode=clean_mode,
+                difficulty=clean_diff,
+                sessions=[],
+                messages=[],
+            )
+
     system_instruction = _build_live_system_prompt(
-        clean_mode, clean_diff, clean_lang, recent_context
+        clean_mode, clean_diff, clean_lang, recent_context, resolved_ctx
     )
 
     base_url = "https://generativelanguage.googleapis.com/v1beta"
@@ -1445,6 +1991,7 @@ async def _analyze_live_user_turns(
     language_hint: str,
     user_entries: list[tuple[int, str]],
     user_gemini_key: str | None = None,
+    learner_context: dict | None = None,
 ) -> dict[int, dict]:
     """Optional single-shot post-call batch phrasing + adaptive structure_hint review."""
     if not user_entries:
@@ -1452,10 +1999,11 @@ async def _analyze_live_user_turns(
 
     target = user_entries[-10:]
     lines = [f"[{idx}] {text}" for idx, text in target]
+    role_phrase = _learner_role_phrase(learner_context)
     system_prompt = (
         f"You are an English communication coach reviewing transcripts from a {mode} voice call "
-        f"(difficulty: {difficulty}). {_language_hint_instruction(language_hint)} "
-        "For each numbered student line, evaluate grammar, phrasing, and whether a SINGLE missing structure tip is needed. "
+        f"for {role_phrase} (difficulty: {difficulty}). {_language_hint_instruction(language_hint)} "
+        "For each numbered learner line, evaluate grammar, phrasing, and whether a SINGLE missing structure tip is needed. "
         "Never list multiple structure steps. Leave structure_hint empty when not needed. "
         'Return ONLY JSON: {"items": [{"idx": 0, "is_clean": true, "better_version": "", '
         '"key_fix": "", "structure_hint": "", "vocab_upgrade": "", "helper_hint": ""}]}.'
@@ -1509,6 +2057,7 @@ async def save_live_call_transcript(
     turns: list[dict],
     session_id: str | None = None,
     user_gemini_key: str | None = None,
+    profile: dict | None = None,
 ) -> dict:
     """Persist completed Gemini Live voice call turns into comm_sessions & comm_messages with optional phrasing fixes."""
     clean_mode = mode.strip().lower()
@@ -1570,6 +2119,13 @@ async def save_live_call_transcript(
     ]
 
     # Run optional single-shot post-call phrasing review concurrently with session creation if new
+    light_ctx = _assemble_learner_context(
+        profile=profile,
+        mode=clean_mode,
+        difficulty=clean_diff,
+        sessions=[],
+        messages=[],
+    )
     review_coro = _analyze_live_user_turns(
         client,
         mode=clean_mode,
@@ -1577,6 +2133,7 @@ async def save_live_call_transcript(
         language_hint=clean_lang,
         user_entries=user_entries,
         user_gemini_key=user_gemini_key,
+        learner_context=light_ctx,
     )
 
     if session is None:
