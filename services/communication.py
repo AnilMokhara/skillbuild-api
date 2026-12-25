@@ -1963,7 +1963,6 @@ async def create_live_call_session(
                 "end_of_speech_sensitivity": "low",
                 "prefix_padding_ms": 300,
                 "silence_duration_ms": silence_ms,
-                "activity_handling": "start_of_activity_interrupts",
             },
         },
     }
@@ -1974,6 +1973,28 @@ async def create_live_call_session(
         json=create_payload,
         timeout=20.0,
     )
+
+    if (
+        create_resp.status_code == 400
+        and "audio_config" in create_resp.text.lower()
+        and "unknown parameter" in create_resp.text.lower()
+    ):
+        print(
+            f"[live-voice] audio_config rejected by API, retrying without audio_config: {create_resp.text[:300]}",
+            flush=True,
+        )
+        fallback_payload = {
+            **create_payload,
+            "generation_config": {
+                k: v for k, v in create_payload["generation_config"].items() if k != "audio_config"
+            },
+        }
+        create_resp = await client.post(
+            f"{base_url}/interactions",
+            headers=headers,
+            json=fallback_payload,
+            timeout=20.0,
+        )
 
     if create_resp.status_code not in (200, 201):
         detail = create_resp.text[:240]
