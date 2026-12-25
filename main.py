@@ -15,6 +15,7 @@ from services.admin_ops import delete_qa_cache_entry, delete_tutor_report, list_
 from services.tutor import handle_tutor_message
 from services.system_ops import get_admin_overview_stats, get_app_settings, update_app_settings
 from services.ai_manager import list_ai_review_logs, rollback_ai_review, run_ai_manager_review
+from fastapi.responses import Response
 from services.communication import (
     COMMUNICATION_PRESETS,
     create_comm_session,
@@ -29,6 +30,7 @@ from services.communication import (
     create_live_call_session,
     save_live_call_transcript,
     clear_empty_comm_sessions,
+    synthesize_comm_tts,
     update_comm_session_settings,
 )
 
@@ -1651,6 +1653,14 @@ class CommLiveTokenRequest(BaseModel):
     difficulty: Literal["beginner", "intermediate", "advanced"] = "intermediate"
     language_hint: str = "en"
     recent_context: list[dict] | None = None
+    voice: str = "Fola"
+    language: str = "en-US"
+
+
+class CommTtsRequest(BaseModel):
+    text: str
+    voice: str = "Fola"
+    language: str = "en-US" 
 
 
 class CommLiveTurnItem(BaseModel):
@@ -1731,7 +1741,76 @@ async def post_comm_live_token(
                 service_headers=headers,
                 user_id=user_id,
                 profile=profile,
+                voice=payload.voice,
+                language=payload.language,
             )
+        except PermissionError as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+
+
+
+
+@app.post("/communication/tts")
+async def post_comm_tts(
+    payload: CommTtsRequest,
+    authorization: str | None = Header(default=None),
+    x_user_gemini_key: str | None = Header(default=None, alias="X-User-Gemini-Key"),
+):
+    async with httpx.AsyncClient(timeout=35) as client:
+        user_id = await _verify_user_token(client, authorization)
+        headers = _service_headers()
+        _, settings, cd_resp = await asyncio.gather(
+            _require_onboarded(client, user_id),
+            get_app_settings(client, SUPABASE_URL, headers),
+            client.post(
+                f"{SUPABASE_URL}/rest/v1/rpc/check_ai_cooldown",
+                headers={**headers, "Content-Type": "application/json"},
+                json={"p_user": user_id, "p_cooldown_seconds": 1},
+            ),
+        )
+
+        tutor_mode = settings.get("tutor_mode", "normal")
+        if tutor_mode == "paused":
+            raise HTTPException(
+                status_code=503,
+                detail="AI Coach is temporarily paused by the administrator.",
+            )
+
+        user_key = (x_user_gemini_key or "").strip()
+        if tutor_mode == "byok_only" and not user_key:
+            raise HTTPException(
+                status_code=503,
+                detail="High-traffic mode is active. Add your own free Gemini API key in Settings.",
+            )
+
+        if cd_resp.status_code == 200 and cd_resp.json() is False:
+            raise HTTPException(
+                status_code=429,
+                detail="Please wait a moment before playing another clip.",
+            )
+
+        server_key = (
+            os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
+        ).strip()
+        effective_key = user_key or server_key
+
+        try:
+            audio_bytes, mime_type = await synthesize_comm_tts(
+                client,
+                api_key=effective_key,
+                text=payload.text,
+                voice=payload.voice,
+                language=payload.language,
+            )
+            return Response(
+                content=audio_bytes,
+                media_type=mime_type,
+                headers={"Cache-Control": "no-store"},
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
         except PermissionError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
         except RuntimeError as exc:

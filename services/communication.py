@@ -1,6 +1,9 @@
 import asyncio
 from datetime import datetime, timedelta, timezone
+import base64
+import io
 import json
+import wave
 import random
 import re
 import httpx
@@ -1881,6 +1884,184 @@ def _build_live_system_prompt(
     return base
 
 
+ALLOWED_VOICES = ("Fola", "Aoede", "Callirrhoe", "Achird", "Alnilam", "Achernar")
+ALLOWED_VOICE_MAP = {v.lower(): v for v in ALLOWED_VOICES}
+ALLOWED_VOICE_LANGS = {
+    "en-in": ("en-IN", "natural Indian English accent"),
+    "en-us": ("en-US", "natural American English accent"),
+    "en-gb": ("en-GB", "natural British English accent"),
+    "en-au": ("en-AU", "natural Australian English accent"),
+}
+TTS_MODEL = "gemini-3.8-flash-lite-tts"
+TTS_FALLBACK_VOICE = "Callirrhoe"
+
+
+def _normalize_voice(voice: str | None) -> str:
+    key = str(voice or "").strip().lower()
+    return ALLOWED_VOICE_MAP.get(key, "Fola")
+
+
+def _normalize_voice_lang(language: str | None) -> tuple[str, str]:
+    key = str(language or "").strip().lower().replace("_", "-")
+    return ALLOWED_VOICE_LANGS.get(key, ("en-US", "natural American English accent"))
+
+
+def _clean_text_for_tts(text: str, max_chars: int = 1200) -> str:
+    cleaned = re.sub(r"```[\s\S]*?```", " ", str(text or ""))
+    cleaned = re.sub(r"`([^`]*)`", r"\1", cleaned)
+    cleaned = re.sub(r"\*\*([^*]+)\*\*", r"\1", cleaned)
+    cleaned = re.sub(r"\*([^*]+)\*", r"\1", cleaned)
+    cleaned = re.sub(r"^\s*[-*?]\s+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_chars]
+
+
+def _extract_interaction_audio_b64(payload: dict) -> str:
+    out_audio = payload.get("output_audio")
+    if isinstance(out_audio, dict) and isinstance(out_audio.get("data"), str) and out_audio["data"].strip():
+        return out_audio["data"].strip()
+
+    steps = payload.get("steps")
+    if isinstance(steps, list):
+        for step in reversed(steps):
+            if not isinstance(step, dict) or step.get("type") != "model_output":
+                continue
+            contents = step.get("content")
+            if not isinstance(contents, list):
+                continue
+            for part in reversed(contents):
+                if isinstance(part, dict) and part.get("type") == "audio" and isinstance(part.get("data"), str):
+                    if part["data"].strip():
+                        return part["data"].strip()
+
+    outputs = payload.get("outputs")
+    if isinstance(outputs, list):
+        for part in reversed(outputs):
+            if isinstance(part, dict) and part.get("type") == "audio" and isinstance(part.get("data"), str):
+                if part["data"].strip():
+                    return part["data"].strip()
+
+    return ""
+
+
+def _ensure_wav_bytes(audio_bytes: bytes) -> bytes:
+    if audio_bytes[:4] == b"RIFF":
+        return audio_bytes
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(audio_bytes)
+    return buf.getvalue()
+
+
+async def synthesize_comm_tts(
+    client: httpx.AsyncClient,
+    *,
+    api_key: str,
+    text: str,
+    voice: str = "Fola",
+    language: str = "en-US",
+) -> tuple[bytes, str]:
+    """Synthesize read-aloud speech via Gemini 3.8 Flash-Lite TTS (v1beta/interactions)."""
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        raise PermissionError(
+            "GEMINI_API_KEY is not configured on the server. Add it in Render env vars or enter your free Gemini key in Settings."
+        )
+
+    clean_text = _clean_text_for_tts(text)
+    if not clean_text:
+        raise ValueError("Nothing to read aloud.")
+
+    clean_voice = _normalize_voice(voice)
+    clean_lang, accent_desc = _normalize_voice_lang(language)
+
+    base_url = "https://generativelanguage.googleapis.com/v1beta"
+    headers = {
+        "x-goog-api-key": clean_key,
+        "Content-Type": "application/json",
+    }
+
+    def _build_payload(v_name: str, include_store: bool) -> dict:
+        body: dict = {
+            "model": TTS_MODEL,
+            "input": [
+                {
+                    "type": "user_input",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": clean_text,
+                            "annotations": [
+                                {
+                                    "type": "speech_metadata",
+                                    "style": f"{accent_desc}, clear and natural conversational pace",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ],
+            "response_format": {"type": "audio"},
+            "generation_config": {
+                "speech_config": [{"voice": v_name}],
+            },
+        }
+        if include_store:
+            body["store"] = False
+        return body
+
+    include_store = True
+    chosen_voice = clean_voice
+    resp = await client.post(
+        f"{base_url}/interactions",
+        headers=headers,
+        json=_build_payload(chosen_voice, include_store),
+        timeout=25.0,
+    )
+
+    if resp.status_code == 400 and "store" in resp.text.lower() and "unknown" in resp.text.lower():
+        include_store = False
+        resp = await client.post(
+            f"{base_url}/interactions",
+            headers=headers,
+            json=_build_payload(chosen_voice, include_store),
+            timeout=25.0,
+        )
+
+    if (
+        resp.status_code in (400, 404)
+        and chosen_voice != TTS_FALLBACK_VOICE
+        and any(tok in resp.text.lower() for tok in ("voice", "speech_config", "not found"))
+    ):
+        print(
+            f"[comm-tts] voice '{chosen_voice}' rejected by {TTS_MODEL}, retrying with '{TTS_FALLBACK_VOICE}': {resp.text[:240]}",
+            flush=True,
+        )
+        chosen_voice = TTS_FALLBACK_VOICE
+        resp = await client.post(
+            f"{base_url}/interactions",
+            headers=headers,
+            json=_build_payload(chosen_voice, include_store),
+            timeout=25.0,
+        )
+
+    if resp.status_code not in (200, 201):
+        if resp.status_code == 429:
+            raise RuntimeError("TTS quota or rate limit reached right now.")
+        raise RuntimeError(f"Could not synthesize voice ({resp.status_code}): {resp.text[:240]}")
+
+    data = resp.json()
+    b64_audio = _extract_interaction_audio_b64(data)
+    if not b64_audio:
+        raise RuntimeError("TTS response did not contain audio data.")
+
+    audio_bytes = _ensure_wav_bytes(base64.b64decode(b64_audio))
+    return audio_bytes, "audio/wav"
+
+
 async def create_live_call_session(
     client: httpx.AsyncClient,
     *,
@@ -1894,6 +2075,8 @@ async def create_live_call_session(
     user_id: str | None = None,
     profile: dict | None = None,
     learner_context: dict | None = None,
+    voice: str = "Fola",
+    language: str = "en-US",
 ) -> dict:
     """Create a Gemini Live 1 interaction (store=false) and mint a short-lived ephemeral auth_token."""
     clean_key = (api_key or "").strip()
@@ -1911,6 +2094,8 @@ async def create_live_call_session(
     clean_lang = language_hint.strip().lower()
     if clean_lang not in VALID_LANG_HINTS:
         clean_lang = "en"
+    clean_voice = _normalize_voice(voice)
+    clean_voice_lang, _accent_desc = _normalize_voice_lang(language)
 
     resolved_ctx = learner_context
     if resolved_ctx is None:
@@ -1956,7 +2141,7 @@ async def create_live_call_session(
         "system_instruction": system_instruction,
         "generation_config": {
             "thinking_level": "minimal",
-            "speech_config": [{"voice": "Fola", "language": "en-US"}],
+            "speech_config": [{"voice": clean_voice, "language": clean_voice_lang}],
             "audio_config": {
                 "vad_mode": "auto",
                 "start_of_speech_sensitivity": "low",
@@ -1996,6 +2181,31 @@ async def create_live_call_session(
             timeout=20.0,
         )
 
+    if (
+        create_resp.status_code in (400, 404)
+        and (clean_voice != "Fola" or clean_voice_lang != "en-US")
+        and any(tok in create_resp.text.lower() for tok in ("voice", "speech_config", "language"))
+    ):
+        print(
+            f"[live-voice] speech_config ({clean_voice}, {clean_voice_lang}) rejected, falling back to (Fola, en-US): {create_resp.text[:260]}",
+            flush=True,
+        )
+        clean_voice, clean_voice_lang = "Fola", "en-US"
+        safe_gen = dict(create_payload["generation_config"])
+        safe_gen["speech_config"] = [{"voice": "Fola", "language": "en-US"}]
+        if (
+            "audio_config" in safe_gen
+            and create_resp.status_code == 400
+            and "audio_config" in create_resp.text.lower()
+        ):
+            safe_gen.pop("audio_config", None)
+        create_resp = await client.post(
+            f"{base_url}/interactions",
+            headers=headers,
+            json={**create_payload, "generation_config": safe_gen},
+            timeout=20.0,
+        )
+
     if create_resp.status_code not in (200, 201):
         detail = create_resp.text[:240]
         if create_resp.status_code == 429:
@@ -2025,6 +2235,8 @@ async def create_live_call_session(
         "auth_token": auth_token,
         "expires_at": token_data.get("expires_at"),
         "model": "gemini-live-1",
+        "voice": clean_voice,
+        "language": clean_voice_lang,
     }
 
 
