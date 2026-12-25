@@ -1869,6 +1869,15 @@ def _build_live_system_prompt(
             "Do NOT fall back to generic 'tell me about your college and projects' questions unless that is explicitly part of the assigned angle."
         )
 
+    base += (
+        "\n\nHUMAN TURN-TAKING & PACING RULE (VERY IMPORTANT): "
+        "Act like a calm, attentive human speaking partner ? not an impatient AI. "
+        "Learners often pause for a second or two, say 'um'/'uh'/'wait', or trail off mid-thought (ending on words like 'and', 'but', 'because', 'so', 'like', 'I think', or 'actually'). "
+        "NEVER jump into a full reply or interrupt just because of a brief pause or unfinished sentence. "
+        "If the learner's utterance clearly sounds incomplete, respond only with a very short, warm go-ahead cue (such as 'Take your time, go ahead.' or 'Mm-hmm, go on.') and wait for them to finish before answering. "
+        "Respond naturally to the learner's full idea using varied, casual human acknowledgments ('Makes sense,' 'Fair point,' 'I see what you mean') instead of scripted phrasing, ask only one clear follow-up question per turn, and never talk over the learner."
+    )
+
     return base
 
 
@@ -1934,6 +1943,13 @@ async def create_live_call_session(
         "Content-Type": "application/json",
     }
 
+    # Longer thinking-pause tolerance for beginners; snappier turn-taking for advanced speakers
+    silence_ms = {
+        "beginner": 1800,
+        "intermediate": 1500,
+        "advanced": 1200,
+    }.get(clean_diff, 1500)
+
     create_payload = {
         "model": "gemini-live-1",
         "store": False,
@@ -1941,6 +1957,14 @@ async def create_live_call_session(
         "generation_config": {
             "thinking_level": "minimal",
             "speech_config": [{"voice": "Fola", "language": "en-US"}],
+            "audio_config": {
+                "vad_mode": "auto",
+                "start_of_speech_sensitivity": "low",
+                "end_of_speech_sensitivity": "low",
+                "prefix_padding_ms": 300,
+                "silence_duration_ms": silence_ms,
+                "activity_handling": "start_of_activity_interrupts",
+            },
         },
     }
 
