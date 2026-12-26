@@ -284,6 +284,7 @@ def _assemble_learner_context(
     difficulty: str,
     sessions: list[dict],
     messages: list[dict],
+    assistant_messages: list[dict] | None = None,
 ) -> dict:
     first_name = _sanitize_first_name(profile)
     branch = _sanitize_field((profile or {}).get("branch"), 40)
@@ -310,7 +311,7 @@ def _assemble_learner_context(
         skey = scen.lower()
         if scen and skey not in _DEFAULT_SCENARIO_LABELS and skey not in seen_topics:
             seen_topics.add(skey)
-            if len(recent_topics) < 6:
+            if len(recent_topics) < 12:
                 recent_topics.append(scen)
 
         fb = s.get("feedback_json")
@@ -325,6 +326,28 @@ def _assemble_learner_context(
                 nd = _clean_prompt_text(fb.get("next_drill"), 120)
                 if nd:
                     last_next_drill = nd
+
+    # Also deduplicate against the coach's actual earliest opening message per recent session
+    earliest_by_session: dict[str, tuple[str, str]] = {}
+    for am in (assistant_messages or []):
+        if not isinstance(am, dict):
+            continue
+        sid = str(am.get("session_id") or "").strip()
+        ts = str(am.get("created_at") or "")
+        raw_open = _clean_prompt_text(am.get("content"), 140)
+        if not sid or not raw_open:
+            continue
+        prev = earliest_by_session.get(sid)
+        if prev is None or (ts and (not prev[0] or ts < prev[0])):
+            earliest_by_session[sid] = (ts, raw_open)
+
+    for _ts, opener_txt in sorted(earliest_by_session.values(), key=lambda x: x[0], reverse=True):
+        trimmed_opener = re.sub(r"^(?:hi|hello|hey)(?:\s+[a-zA-Z]+)?[!,.\s]+", "", opener_txt, flags=re.IGNORECASE).strip()
+        trimmed_opener = _clean_prompt_text(trimmed_opener, 95)
+        okey = trimmed_opener.lower()
+        if len(trimmed_opener) >= 12 and okey not in seen_topics and len(recent_topics) < 12:
+            seen_topics.add(okey)
+            recent_topics.append(trimmed_opener)
 
     dim_avgs = {
         k: (sum(vals) / len(vals))
@@ -479,6 +502,13 @@ async def build_learner_comm_context(
             headers=service_headers,
             timeout=5.0,
         ),
+        client.get(
+            f"{supabase_url}/rest/v1/comm_messages"
+            f"?user_id=eq.{user_id}&role=eq.assistant&order=created_at.desc&limit=24"
+            f"&select=session_id,content,created_at",
+            headers=service_headers,
+            timeout=5.0,
+        ),
     ]
     need_profile = prof_data is None
     if need_profile:
@@ -491,7 +521,7 @@ async def build_learner_comm_context(
         )
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
-    sess_res, msg_res = results[0], results[1]
+    sess_res, msg_res, asst_res = results[0], results[1], results[2]
     sessions = (
         sess_res.json()
         if isinstance(sess_res, httpx.Response) and sess_res.status_code == 200 and isinstance(sess_res.json(), list)
@@ -502,8 +532,13 @@ async def build_learner_comm_context(
         if isinstance(msg_res, httpx.Response) and msg_res.status_code == 200 and isinstance(msg_res.json(), list)
         else []
     )
-    if need_profile and len(results) > 2:
-        pr = results[2]
+    assistant_messages = (
+        asst_res.json()
+        if isinstance(asst_res, httpx.Response) and asst_res.status_code == 200 and isinstance(asst_res.json(), list)
+        else []
+    )
+    if need_profile and len(results) > 3:
+        pr = results[3]
         if isinstance(pr, httpx.Response) and pr.status_code == 200 and isinstance(pr.json(), list) and pr.json():
             prof_data = pr.json()[0]
 
@@ -513,6 +548,7 @@ async def build_learner_comm_context(
         difficulty=difficulty,
         sessions=sessions,
         messages=messages,
+        assistant_messages=assistant_messages,
     )
 
 
@@ -655,7 +691,14 @@ def _build_finish_system_prompt(
     return f"""Expert English communication evaluator assessing a session for {role_phrase}.
 Mode: {mode} | Topic: {scenario} | Difficulty: {difficulty}
 {personal_section}
-Focus on honest, high-leverage feedback that improves real spoken and written communication quickly. Build `next_drill` around the learner's actual weak spot from this session (and avoid repeating the previous drill if already practiced).
+Focus on honest, high-leverage feedback that builds global intelligibility, structured thinking, and natural workplace clarity (never penalize standard regional style; target unclear phrasing, filler crutches, direct-translation habits, and weak structure). Build `next_drill` around the learner's actual weak spot from this session (and avoid repeating the previous drill if already practiced).
+
+Calibrated 1-10 rubric anchors (apply strictly so scores stay consistent):
+- 1-3: Fragmented sentences, frequent grammar breaks, hard to follow.
+- 4-5: Understandable but hesitant, repetitive fillers, direct-translation phrasing, or missing structure.
+- 6-7: Clear campus/general English with occasional tense, preposition, or conciseness slips.
+- 8-9: Crisp, structured, interview/workplace-ready English with strong clarity and precision.
+- 10: Executive-level clarity, zero redundancy, effortless structure.
 
 Return ONLY valid JSON (no markdown fences):
 {{
@@ -2384,10 +2427,19 @@ async def save_live_call_transcript(
         text = scrub_pii(str(t.get("content") or "").strip())[:2500]
         if not text:
             continue
+        raw_dur = t.get("duration_sec")
+        dur = (
+            round(float(raw_dur), 2)
+            if isinstance(raw_dur, (int, float)) and 0.4 <= float(raw_dur) <= 600.0
+            else None
+        )
         if cleaned_turns and cleaned_turns[-1]["role"] == role:
             cleaned_turns[-1]["content"] = (cleaned_turns[-1]["content"] + " " + text)[:2500]
+            if dur is not None:
+                prev_dur = cleaned_turns[-1].get("duration_sec") or 0.0
+                cleaned_turns[-1]["duration_sec"] = round(prev_dur + dur, 2)
         else:
-            cleaned_turns.append({"role": role, "content": text})
+            cleaned_turns.append({"role": role, "content": text, "duration_sec": dur})
 
     if not cleaned_turns:
         raise ValueError("No spoken transcript to save.")
@@ -2476,7 +2528,7 @@ async def save_live_call_transcript(
     for idx, t in enumerate(cleaned_turns):
         ts = base_ts + timedelta(milliseconds=idx * 10)
         if t["role"] == "user":
-            metrics = analyze_speech_metrics(t["content"], None)
+            metrics = analyze_speech_metrics(t["content"], t.get("duration_sec"))
             reviewed = feedback_map.get(idx)
             if reviewed:
                 correction = {
