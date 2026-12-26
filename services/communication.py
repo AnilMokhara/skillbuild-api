@@ -371,8 +371,8 @@ def _assemble_learner_context(
             if hits:
                 crutch_totals[word] = crutch_totals.get(word, 0) + hits
         wpm_v = m.get("wpm")
-        if isinstance(wpm_v, int) and 30 <= wpm_v <= 260:
-            wpm_vals.append(wpm_v)
+        if isinstance(wpm_v, (int, float)) and not isinstance(wpm_v, bool) and 30 <= wpm_v <= 260:
+            wpm_vals.append(round(wpm_v))
 
         corr = m.get("correction_json")
         if isinstance(corr, dict) and not corr.get("is_clean"):
@@ -452,9 +452,9 @@ def _format_learner_coaching_block(learner_context: dict | None, *, for_voice: b
     avg_wpm = learner_context.get("avg_wpm")
     if avg_wpm is not None:
         if avg_wpm >= 165:
-            focus_bits.append(f"average pace is fast (~{avg_wpm} WPM) ? encourage brief pauses")
+            focus_bits.append(f"average pace is fast (~{avg_wpm} WPM) — encourage brief pauses")
         elif avg_wpm <= 95:
-            focus_bits.append(f"average pace is cautious (~{avg_wpm} WPM) ? encourage short confident phrases")
+            focus_bits.append(f"average pace is cautious (~{avg_wpm} WPM) — encourage short confident phrases")
     if focus_bits:
         lines.append("- Active optimization focus: " + "; ".join(focus_bits) + ".")
 
@@ -1278,7 +1278,7 @@ async def finish_comm_session(
 
     total_words = sum(int(m.get("word_count") or 0) for m in user_turns)
     total_fillers = sum(int(m.get("filler_count") or 0) for m in user_turns)
-    wpm_vals = [int(m["wpm"]) for m in user_turns if isinstance(m.get("wpm"), int)]
+    wpm_vals = [round(m["wpm"]) for m in user_turns if isinstance(m.get("wpm"), (int, float)) and not isinstance(m.get("wpm"), bool) and 30 <= m["wpm"] <= 260]
     avg_wpm = round(sum(wpm_vals) / len(wpm_vals)) if wpm_vals else None
 
     tx_lines: list[str] = []
@@ -1487,8 +1487,9 @@ async def get_comm_suggestions(
 
     structure_hints_seen: list[str] = []
     for m in messages:
-        if isinstance(m.get("wpm"), int):
-            wpm_list.append(int(m["wpm"]))
+        raw_wpm = m.get("wpm")
+        if isinstance(raw_wpm, (int, float)) and not isinstance(raw_wpm, bool) and 30 <= raw_wpm <= 260:
+            wpm_list.append(round(raw_wpm))
         corr = m.get("correction_json")
         if not isinstance(corr, dict):
             continue
@@ -2553,7 +2554,7 @@ async def save_live_call_transcript(
                     "content": t["content"],
                     "correction_json": correction,
                     "word_count": metrics["word_count"],
-                    "wpm": None,
+                    "wpm": metrics["wpm"],
                     "filler_count": metrics["filler_count"],
                     "provider": None,
                     "model": None,
