@@ -1,5 +1,6 @@
 import asyncio
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Literal
@@ -522,9 +523,19 @@ async def export_my_data(authorization: str | None = Header(default=None)):
             f"{SUPABASE_URL}/rest/v1/mock_test_attempts?user_id=eq.{user_id}&order=created_at.desc&select=*",
             headers=headers,
         )
-        exams_resp = await client.get(
-            f"{SUPABASE_URL}/rest/v1/exam_answer_attempts?user_id=eq.{user_id}&order=created_at.desc&select=*",
-            headers=headers,
+        exams_resp, comm_sess_resp, comm_msg_resp = await asyncio.gather(
+            client.get(
+                f"{SUPABASE_URL}/rest/v1/exam_answer_attempts?user_id=eq.{user_id}&order=created_at.desc&select=*",
+                headers=headers,
+            ),
+            client.get(
+                f"{SUPABASE_URL}/rest/v1/comm_sessions?user_id=eq.{user_id}&order=created_at.desc&select=*",
+                headers=headers,
+            ),
+            client.get(
+                f"{SUPABASE_URL}/rest/v1/comm_messages?user_id=eq.{user_id}&order=created_at.asc&select=*",
+                headers=headers,
+            ),
         )
         if profile_resp.status_code != 200 or progress_resp.status_code != 200:
             raise HTTPException(status_code=500, detail="Failed to export user data")
@@ -537,6 +548,8 @@ async def export_my_data(authorization: str | None = Header(default=None)):
             "documents": docs_resp.json() if docs_resp.status_code == 200 else [],
             "mock_test_attempts": mocks_resp.json() if mocks_resp.status_code == 200 else [],
             "exam_answer_attempts": exams_resp.json() if exams_resp.status_code == 200 else [],
+            "comm_sessions": comm_sess_resp.json() if comm_sess_resp.status_code == 200 else [],
+            "comm_messages": comm_msg_resp.json() if comm_msg_resp.status_code == 200 else [],
         }
 
 
@@ -1752,6 +1765,22 @@ async def post_comm_live_token(
 
 
 
+_TTS_LAST_HIT: dict[str, float] = {}
+
+
+def _allow_tts_request(user_id: str, min_gap_sec: float = 0.6) -> bool:
+    now = time.monotonic()
+    last = _TTS_LAST_HIT.get(user_id, 0.0)
+    if now - last < min_gap_sec:
+        return False
+    if len(_TTS_LAST_HIT) > 500:
+        cutoff = now - 60.0
+        for k in [uid for uid, ts in _TTS_LAST_HIT.items() if ts < cutoff]:
+            _TTS_LAST_HIT.pop(k, None)
+    _TTS_LAST_HIT[user_id] = now
+    return True
+
+
 @app.post("/communication/tts")
 async def post_comm_tts(
     payload: CommTtsRequest,
@@ -1761,14 +1790,9 @@ async def post_comm_tts(
     async with httpx.AsyncClient(timeout=35) as client:
         user_id = await _verify_user_token(client, authorization)
         headers = _service_headers()
-        _, settings, cd_resp = await asyncio.gather(
+        _, settings = await asyncio.gather(
             _require_onboarded(client, user_id),
             get_app_settings(client, SUPABASE_URL, headers),
-            client.post(
-                f"{SUPABASE_URL}/rest/v1/rpc/check_ai_cooldown",
-                headers={**headers, "Content-Type": "application/json"},
-                json={"p_user": user_id, "p_cooldown_seconds": 1},
-            ),
         )
 
         tutor_mode = settings.get("tutor_mode", "normal")
@@ -1785,7 +1809,7 @@ async def post_comm_tts(
                 detail="High-traffic mode is active. Add your own free Gemini API key in Settings.",
             )
 
-        if cd_resp.status_code == 200 and cd_resp.json() is False:
+        if not _allow_tts_request(user_id):
             raise HTTPException(
                 status_code=429,
                 detail="Please wait a moment before playing another clip.",

@@ -898,7 +898,7 @@ async def quick_start_comm_turn(
             task="comm",
             system_prompt=system_prompt,
             user_prompt=user_prompt,
-            max_tokens=360,
+            max_tokens=580,
             json_mode=True,
             user_gemini_key=user_gemini_key,
             skip_scrub=True,
@@ -1019,7 +1019,7 @@ async def handle_comm_turn(
             service_headers,
             user_id=user_id,
             session_id=session_id,
-            message_limit=6,
+            message_limit=12,
             latest_only=True,
         ),
         check_prompt_injection(client, raw_text),
@@ -1077,6 +1077,7 @@ async def handle_comm_turn(
         learner_ctx["starter_tag"], learner_ctx["starter_angle"] = _pick_fresh_starter(
             mode_now, learner_ctx.get("recent_topics") or [], learner_ctx.get("branch") or "", learner_ctx.get("weakest_dim")
         )
+    learner_ctx["difficulty"] = effective_diff
     system_prompt = _build_turn_system_prompt(
         mode=mode_now,
         scenario=str(session.get("scenario") or ""),
@@ -1090,7 +1091,7 @@ async def handle_comm_turn(
         task="comm",
         system_prompt=system_prompt,
         user_prompt=user_prompt,
-        max_tokens=360,
+        max_tokens=580,
         json_mode=True,
         user_gemini_key=user_gemini_key,
         skip_scrub=True,
@@ -1256,6 +1257,7 @@ async def finish_comm_session(
         "Return ONLY the required JSON scorecard."
     )
 
+    learner_ctx["difficulty"] = str(session.get("difficulty") or "intermediate")
     system_prompt = _build_finish_system_prompt(
         mode=str(session.get("mode") or "conversation"),
         scenario=str(session.get("scenario") or ""),
@@ -1656,6 +1658,7 @@ async def edit_comm_message(
         learner_ctx["starter_tag"], learner_ctx["starter_angle"] = _pick_fresh_starter(
             mode_now, learner_ctx.get("recent_topics") or [], learner_ctx.get("branch") or "", learner_ctx.get("weakest_dim")
         )
+    learner_ctx["difficulty"] = effective_diff
     system_prompt = _build_turn_system_prompt(
         mode=mode_now,
         scenario=scenario_title,
@@ -1670,7 +1673,7 @@ async def edit_comm_message(
         task="comm",
         system_prompt=system_prompt,
         user_prompt=user_prompt,
-        max_tokens=360,
+        max_tokens=580,
         json_mode=True,
         user_gemini_key=user_gemini_key,
         skip_scrub=True,
@@ -2250,6 +2253,52 @@ async def _analyze_live_user_turns(
     user_gemini_key: str | None = None,
     learner_context: dict | None = None,
 ) -> dict[int, dict]:
+    if not user_entries:
+        return {}
+    trimmed = user_entries[-40:]
+    if len(trimmed) <= 10:
+        return await _analyze_live_user_turns_chunk(
+            client,
+            mode=mode,
+            difficulty=difficulty,
+            language_hint=language_hint,
+            user_entries=trimmed,
+            user_gemini_key=user_gemini_key,
+            learner_context=learner_context,
+        )
+    chunks = [trimmed[i : i + 10] for i in range(0, len(trimmed), 10)]
+    results = await asyncio.gather(
+        *[
+            _analyze_live_user_turns_chunk(
+                client,
+                mode=mode,
+                difficulty=difficulty,
+                language_hint=language_hint,
+                user_entries=chunk,
+                user_gemini_key=user_gemini_key,
+                learner_context=learner_context,
+            )
+            for chunk in chunks
+        ],
+        return_exceptions=True,
+    )
+    merged: dict[int, dict] = {}
+    for res in results:
+        if isinstance(res, dict):
+            merged.update(res)
+    return merged
+
+
+async def _analyze_live_user_turns_chunk(
+    client: httpx.AsyncClient,
+    *,
+    mode: str,
+    difficulty: str,
+    language_hint: str,
+    user_entries: list[tuple[int, str]],
+    user_gemini_key: str | None = None,
+    learner_context: dict | None = None,
+) -> dict[int, dict]:
     """Optional single-shot post-call batch phrasing + adaptive structure_hint review."""
     if not user_entries:
         return {}
@@ -2438,7 +2487,7 @@ async def save_live_call_transcript(
                 correction = {
                     "is_clean": False,
                     "better_version": "",
-                    "key_fix": "Live voice turn ? tap Finish & Score in the top menu for a full scorecard.",
+                    "key_fix": "Live voice turn — tap Finish & Score in the top menu for a full scorecard.",
                     "structure_hint": "",
                     "vocab_upgrade": "",
                     "helper_hint": "",
