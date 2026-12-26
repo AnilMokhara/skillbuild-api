@@ -1679,6 +1679,7 @@ class CommTtsRequest(BaseModel):
 class CommLiveTurnItem(BaseModel):
     role: Literal["user", "assistant"]
     content: str
+    duration_sec: float | None = None
 
 
 class CommLiveSaveRequest(BaseModel):
@@ -1686,6 +1687,8 @@ class CommLiveSaveRequest(BaseModel):
     difficulty: Literal["beginner", "intermediate", "advanced"] = "intermediate"
     language_hint: str = "en"
     session_id: str | None = None
+    student_talk_pct: float | None = None
+    avg_wpm: float | None = None
     turns: list[CommLiveTurnItem]
 
 
@@ -1851,7 +1854,7 @@ async def post_comm_live_save(
         user_id = await _verify_user_token(client, authorization)
         profile = await _require_onboarded(client, user_id)
         try:
-            return await save_live_call_transcript(
+            result = await save_live_call_transcript(
                 client,
                 SUPABASE_URL,
                 _service_headers(),
@@ -1864,6 +1867,45 @@ async def post_comm_live_save(
                 user_gemini_key=x_user_gemini_key,
                 profile=profile,
             )
+            # comm_session_stats_patch: persist Talk Balance & Speed (best-effort)
+            sess_obj = result.get("session") if isinstance(result, dict) else None
+            sess_id = sess_obj.get("id") if isinstance(sess_obj, dict) else None
+            if sess_id:
+                stats_patch: dict = {}
+                raw_pct = payload.student_talk_pct
+                if isinstance(raw_pct, (int, float)) and not isinstance(raw_pct, bool):
+                    stats_patch["student_talk_pct"] = max(0, min(100, round(raw_pct)))
+                raw_wpm = payload.avg_wpm
+                if isinstance(raw_wpm, (int, float)) and not isinstance(raw_wpm, bool) and 30 <= raw_wpm <= 260:
+                    stats_patch["avg_wpm"] = round(raw_wpm)
+                else:
+                    saved_msgs = result.get("messages") if isinstance(result.get("messages"), list) else []
+                    wpm_vals = [
+                        round(m["wpm"])
+                        for m in saved_msgs
+                        if isinstance(m, dict)
+                        and m.get("role") == "user"
+                        and isinstance(m.get("wpm"), (int, float))
+                        and not isinstance(m.get("wpm"), bool)
+                        and 30 <= m["wpm"] <= 260
+                    ]
+                    if wpm_vals:
+                        stats_patch["avg_wpm"] = round(sum(wpm_vals) / len(wpm_vals))
+                if stats_patch:
+                    try:
+                        p_res = await client.patch(
+                            f"{SUPABASE_URL}/rest/v1/comm_sessions?id=eq.{sess_id}&user_id=eq.{user_id}",
+                            headers={**_service_headers(), "Content-Type": "application/json"},
+                            json=stats_patch,
+                            timeout=10.0,
+                        )
+                        if p_res.status_code in (200, 204):
+                            sess_obj.update(stats_patch)
+                        else:
+                            print(f"[live-save] comm_sessions stats patch skipped ({p_res.status_code}): {p_res.text[:180]}", flush=True)
+                    except Exception as exc:
+                        print(f"[live-save] comm_sessions stats patch failed: {exc}", flush=True)
+            return result
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except RuntimeError as exc:
@@ -1915,3 +1957,226 @@ async def post_clear_empty_comm_sessions(
             )
         except RuntimeError as exc:
             raise HTTPException(status_code=500, detail=str(exc))
+
+
+# --- Phase 3: Communication prefs sync, Mistake Deck & Fluency Drills ---
+from services.comm_drills import (
+    delete_mistake_card,
+    get_comm_prefs,
+    list_drill_attempts,
+    list_mistake_cards,
+    record_drill_attempt,
+    review_mistake_card,
+    sync_mistake_cards,
+    update_comm_prefs,
+)
+
+
+class CommPrefsUpdateRequest(BaseModel):
+    comm_goal: str | None = None
+    comm_level: Literal["beginner", "intermediate", "advanced"] | None = None
+    comm_voice: str | None = None
+    comm_accent: Literal["en-IN", "en-US", "en-GB", "en-AU"] | None = None
+
+
+class CommMistakeSyncRequest(BaseModel):
+    limit: int = 120
+
+
+class CommMistakeReviewRequest(BaseModel):
+    rating: Literal["again", "good", "easy"]
+    spoken_text: str | None = None
+
+
+class CommDrillAttemptRequest(BaseModel):
+    drill_type: Literal["jam_60s", "fluency_432", "shadow_audio", "listen_summarize", "mistake_review"]
+    prompt_text: str = ""
+    transcript: str = ""
+    duration_sec: float | None = None
+    target_sec: float | None = None
+    accent_code: Literal["en-IN", "en-US", "en-GB", "en-AU"] | None = None
+
+
+@app.get("/communication/prefs")
+async def get_my_comm_prefs(authorization: str | None = Header(default=None)):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await get_comm_prefs(
+                client, SUPABASE_URL, _service_headers(), user_id=user_id
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.patch("/communication/prefs")
+async def patch_my_comm_prefs(
+    payload: CommPrefsUpdateRequest,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await update_comm_prefs(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                user_id=user_id,
+                updates=payload.model_dump(exclude_unset=True),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/communication/mistakes/sync")
+async def post_sync_comm_mistakes(
+    payload: CommMistakeSyncRequest | None = None,
+    authorization: str | None = Header(default=None),
+):
+    limit = payload.limit if payload is not None else 120
+    async with httpx.AsyncClient(timeout=25) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await sync_mistake_cards(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                user_id=user_id,
+                limit=limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/communication/mistakes")
+async def get_my_comm_mistakes(
+    status: str = "due",
+    limit: int = 30,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await list_mistake_cards(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                user_id=user_id,
+                status_filter=status,
+                limit=limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/communication/mistakes/{card_id}/review")
+async def post_review_comm_mistake(
+    card_id: str,
+    payload: CommMistakeReviewRequest,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await review_mistake_card(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                user_id=user_id,
+                card_id=card_id,
+                rating=payload.rating,
+                spoken_text=payload.spoken_text,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.delete("/communication/mistakes/{card_id}")
+async def delete_my_comm_mistake(
+    card_id: str,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await delete_mistake_card(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                user_id=user_id,
+                card_id=card_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.post("/communication/drills/attempt")
+async def post_comm_drill_attempt(
+    payload: CommDrillAttemptRequest,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await record_drill_attempt(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                user_id=user_id,
+                drill_type=payload.drill_type,
+                prompt_text=payload.prompt_text,
+                transcript=payload.transcript,
+                duration_sec=payload.duration_sec,
+                target_sec=payload.target_sec,
+                accent_code=payload.accent_code,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
+
+@app.get("/communication/drills/attempts")
+async def get_my_comm_drill_attempts(
+    drill_type: str | None = None,
+    limit: int = 20,
+    authorization: str | None = Header(default=None),
+):
+    async with httpx.AsyncClient(timeout=20) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await list_drill_attempts(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                user_id=user_id,
+                drill_type=drill_type,
+                limit=limit,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc))
+
