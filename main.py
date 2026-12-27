@@ -2180,3 +2180,42 @@ async def get_my_comm_drill_attempts(
         except RuntimeError as exc:
             raise HTTPException(status_code=500, detail=str(exc))
 
+
+# --- Phase 3 Step 4: Shadow & Pronunciation Lab ---
+from services.comm_audio import evaluate_shadow_audio
+
+
+class CommAudioEvalRequest(BaseModel):
+    audio_b64: str
+    mime_type: str = "audio/webm"
+    target_text: str = ""
+    accent_code: Literal["en-IN", "en-US", "en-GB", "en-AU"] = "en-IN"
+    duration_sec: float | None = None
+
+
+@app.post("/communication/audio-eval")
+async def post_comm_audio_eval(
+    payload: CommAudioEvalRequest,
+    authorization: str | None = Header(default=None),
+    x_user_gemini_key: str | None = Header(default=None, alias="X-User-Gemini-Key"),
+):
+    async with httpx.AsyncClient(timeout=50) as client:
+        user_id = await _verify_user_token(client, authorization)
+        await _require_onboarded(client, user_id)
+        try:
+            return await evaluate_shadow_audio(
+                client,
+                SUPABASE_URL,
+                _service_headers(),
+                user_id=user_id,
+                audio_b64=payload.audio_b64,
+                mime_type=payload.mime_type,
+                target_text=payload.target_text,
+                accent_code=payload.accent_code,
+                duration_sec=payload.duration_sec,
+                user_gemini_key=x_user_gemini_key,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
