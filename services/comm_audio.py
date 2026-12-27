@@ -103,7 +103,7 @@ async def evaluate_shadow_audio(
             "GEMINI_API_KEY is not configured on the server. Add it in Render env vars or enter your free Gemini key in Settings."
         )
 
-    model = os.getenv("GEMINI_AUDIO_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    model = os.getenv("GEMINI_AUDIO_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
     prompt = (
         "You are an encouraging, precise English pronunciation coach for a college student.\n"
         f"Target accent/clarity reference: {clean_accent}.\n"
