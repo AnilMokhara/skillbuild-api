@@ -123,7 +123,7 @@ async def evaluate_shadow_audio(
         "Keep feedback practical and honest. If the audio is silent or unintelligible, return pronunciation_score 0 and empty lists."
     )
 
-    url = f"[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/){model}:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     body = {
         "contents": [
             {
