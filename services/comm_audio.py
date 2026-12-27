@@ -105,22 +105,31 @@ async def evaluate_shadow_audio(
 
     model = os.getenv("GEMINI_AUDIO_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
     prompt = (
-        "You are an encouraging, precise English pronunciation coach for a college student.\n"
+        "You are a STRICT, exacting English pronunciation examiner (IELTS Band 8-9 / accent-clarity standard).\n"
         f"Target accent/clarity reference: {clean_accent}.\n"
     )
     if clean_target:
-        prompt += f'Target sentence to shadow: "{clean_target}"\n'
+        prompt += f'Target sentence to match verbatim: "{clean_target}"\n'
     prompt += (
-        "Listen carefully to the attached audio recording and return ONLY a JSON object with this exact schema:\n"
+        "Do NOT inflate scores to be polite. Most learners should score between 45 and 80 unless articulation, stress, and endings are genuinely crisp.\n"
+        "Grade strictly on:\n"
+        "1. Word Accuracy & Endings (-ed, -s, -t, -d, final consonants, skipped/substituted/misread words): subtract 5-15 points per clear error.\n"
+        "2. Phonemes & Vowel/Consonant Clarity (v/w, th/t/d, r/l, short vs long vowels, consonant clusters).\n"
+        "3. Word Stress & Syllable Timing (penalize flat or misplaced syllable stress).\n"
+        "4. Intonation, Pausing & Fluency (penalize unnatural hesitations, rushed endings, or monotone delivery).\n"
+        "Return ONLY a JSON object with this exact schema:\n"
         "{\n"
-        '  "transcript": "exact words you heard",\n'
-        '  "pronunciation_score": 0-100 integer,\n'
-        '  "clarity_summary": "1 short friendly sentence on overall clarity",\n'
-        '  "mispronounced_words": [{"word": "string", "heard": "string", "tip": "short practical fix"}],\n'
-        '  "stress_tips": ["up to 2 short word-stress tips, e.g. DE-vel-op -> de-VEL-op"],\n'
-        '  "intonation_tip": "1 short sentence on rhythm/pausing/tone"\n'
+        '  "transcript": "exact words you actually heard (do NOT auto-correct to the target)",\n'
+        '  "pronunciation_score": 0-100 integer (strict overall weighted score),\n'
+        '  "accuracy_score": 0-100 integer (phonemes, endings, exact match to target),\n'
+        '  "stress_score": 0-100 integer (word stress & syllable clarity),\n'
+        '  "fluency_score": 0-100 integer (pacing, pausing, intonation),\n'
+        '  "clarity_summary": "1 blunt, constructive sentence naming the biggest issue to fix",\n'
+        '  "mispronounced_words": [{"word": "string", "heard": "exact sound/word heard", "tip": "exact mouth/tongue/stress fix"}],\n'
+        '  "stress_tips": ["up to 3 strict word-stress corrections, e.g. DE-vel-op -> de-VEL-op"],\n'
+        '  "intonation_tip": "1 direct sentence on pausing, rhythm, or pitch drop/rise"\n'
         "}\n"
-        "Keep feedback practical and honest. If the audio is silent or unintelligible, return pronunciation_score 0 and empty lists."
+        "If audio is silent or unintelligible, return 0 for all scores and empty lists."
     )
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
@@ -223,8 +232,20 @@ async def evaluate_shadow_audio(
     except Exception:
         pass
 
+    def _clamp_score(val: object, fallback: int) -> int:
+        if isinstance(val, (int, float)):
+            return int(max(0, min(100, round(float(val)))))
+        return fallback
+
+    accuracy_score = _clamp_score(parsed.get("accuracy_score"), score)
+    stress_score = _clamp_score(parsed.get("stress_score"), score)
+    fluency_score = _clamp_score(parsed.get("fluency_score"), score)
+
     return {
         "score": score,
+        "accuracy_score": accuracy_score,
+        "stress_score": stress_score,
+        "fluency_score": fluency_score,
         "transcript": transcript,
         "word_count": int(metrics["word_count"]),
         "wpm": metrics["wpm"],
