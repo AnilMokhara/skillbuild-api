@@ -1728,10 +1728,10 @@ async def post_comm_live_token(
             )
 
         user_key = (x_user_gemini_key or "").strip()
-        if tutor_mode == "byok_only" and not user_key:
+        if not user_key:
             raise HTTPException(
-                status_code=503,
-                detail="High-traffic mode is active. Add your own free Gemini API key in Settings to start a live call.",
+                status_code=403,
+                detail="Live Speak requires your own free Gemini API key. Add it in Settings (from aistudio.google.com) to start a live call.",
             )
 
         if cd_resp.status_code == 200 and cd_resp.json() is False:
@@ -1740,10 +1740,7 @@ async def post_comm_live_token(
                 detail="Please wait a few seconds before starting another live call.",
             )
 
-        server_key = (
-            os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
-        ).strip()
-        effective_key = user_key or server_key
+        effective_key = user_key
 
         try:
             return await create_live_call_session(
